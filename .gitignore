@@ -1,0 +1,9 @@
+build/
+build-debug/
+build-release/
+build-starter/
+.DS_Store
+*.swp
+*.swo
+compile_commands.json
+.cache/
