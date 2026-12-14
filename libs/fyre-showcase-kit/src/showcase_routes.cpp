@@ -6,10 +6,10 @@ const std::vector<ShowcaseRouteInfo>& allShowcaseRoutes() {
     static const std::vector<ShowcaseRouteInfo> kRoutes = {
         {1, "/counter", "Counter & Overview", "Core", "Live incremental RenderOp diffs & architecture summary"},
         {2, "/device-native", "Device-Native (Accept)", "Core", "Dynamic RFC 9110 Accept negotiation across desktop, editor, overlay & HUD"},
-        {3, "/vss", "View Style Sheets (VSS 1.0)", "Styling", "External text/dear-imgui+vss + @import tokens.vss + @layer/@media/@supports/var()/attr()/reset;"},
+        {3, "/vss", "View Style Sheets (VSS 1.1)", "Styling", "External text/dear-imgui+vss + @import tokens.vss + @layer/@media/@supports/var()/attr()/reset;"},
         {4, "/typography", "Typography & Fonts", "Content", "Heading hierarchy, weights, badges, Markdown & FyreFontRegistry"},
         {5, "/buttons", "Buttons, Menus & Actions", "Controls", "Button variants, links, menus, disabled & hover states"},
-        {6, "/forms", "Forms & Controls", "Controls", "Bidirectional inputs, toggles, sliders, steppers, combos, color & date pickers"},
+        {6, "/forms", "Forms & Controls", "Controls", "Unidirectional inputs, toggles, sliders, steppers, combos, color & date pickers"},
         {7, "/indicators", "Indicators & Feedback", "Controls", "Progress bars, gauges, spinners, badges & ARIA live status/alert regions"},
         {8, "/layout", "Layout & Grids", "Layout", "VStack, HStack, ZStack, Grid, Cards, CollapsingHeader & TreeNode"},
         {9, "/collections", "Lists, Tables & Collections", "Layout", "TabBar, multi-column Table, ScrollView & dynamic row insert/remove"},

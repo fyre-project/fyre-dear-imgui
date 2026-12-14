@@ -17,6 +17,7 @@ class FyreEngine;
 class FyreTabSession;
 
 // Debug-Only DevTools & MCP Server (SPEC.md §11.3 — strictly stripped in Release builds!)
+// Enforces loopback-only binding, 256-bit CSPRNG Bearer authentication, and cross-origin rejection.
 class DevToolsServer {
 public:
     explicit DevToolsServer(FyreEngine& engine);
@@ -26,6 +27,15 @@ public:
     void stop();
     [[nodiscard]] bool isActive() const noexcept { return m_active; }
     [[nodiscard]] const bridge::DevToolsInfo& info() const noexcept { return m_info; }
+    [[nodiscard]] std::string_view authToken() const noexcept { return m_authToken; }
+
+    // Checks loopback host allowlist ("127.0.0.1", "localhost", "::1" only).
+    [[nodiscard]] static bool isLoopbackHost(std::string_view host) noexcept;
+
+    // Authorizes an HTTP/MCP request: returns 200 (OK), 401 (bad/missing Bearer token), or 403 (forbidden Origin).
+    [[nodiscard]] int authorizeRequest(
+        std::string_view authorizationHeader,
+        std::string_view originHeader = {}) const noexcept;
 
     // Handles all 7 MCP JSON-RPC tools:
     // fyre.getManifest, fyre.getTree, fyre.getGeometry, fyre.getDiagnostics,
@@ -35,6 +45,15 @@ public:
         std::string_view argumentsJson,
         bridge::TabId activeTabId = 0);
 
+    // Auth-checked HTTP/MCP dispatcher verifying Bearer token (401) & Origin header (403).
+    [[nodiscard]] std::string dispatchAuthorizedMcpTool(
+        std::string_view toolName,
+        std::string_view argumentsJson,
+        std::string_view authorizationHeader,
+        std::string_view originHeader,
+        bridge::TabId activeTabId,
+        int& outHttpStatus);
+
     void setHighlightedNode(std::optional<bridge::NodeId> nodeId) noexcept { m_highlightedNodeId = nodeId; }
     [[nodiscard]] std::optional<bridge::NodeId> highlightedNodeId() const noexcept { return m_highlightedNodeId; }
 
@@ -42,6 +61,7 @@ private:
     FyreEngine& m_engine;
     bool m_active = false;
     bridge::DevToolsInfo m_info;
+    std::string m_authToken;
     std::optional<bridge::NodeId> m_highlightedNodeId;
 };
 

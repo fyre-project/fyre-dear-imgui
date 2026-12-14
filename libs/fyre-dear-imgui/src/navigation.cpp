@@ -288,23 +288,50 @@ std::optional<std::string> FyreDeepLinkRouter::resolve(
         return reject("empty URL");
     }
 
+    // Reject ANY raw ASCII control char (< 0x20, 0x7F) even before trimming (blocks \r, \n, \0, \t).
+    for (unsigned char c : rawUrl) {
+        if (c < 0x20u || c == 0x7Fu) {
+            return reject("control byte or null byte in deep link");
+        }
+    }
     for (unsigned char c : trimmed) {
-        if (c < 0x20u || c == 0x7Fu || c == '\\') {
-            return reject("control byte, null byte, or backslash in deep link");
+        if (c == '\\') {
+            return reject("backslash in deep link");
         }
     }
 
-    const std::string lower = SafeAttributes::toLowerAscii(trimmed);
-    if (lower.find("%00") != std::string::npos || lower.find("%5c") != std::string::npos) {
-        return reject("encoded null byte or backslash in deep link");
+    // Reject percent-encoded control chars (%00..%1F, %7F), backslash (%5c), and encoded dot (%2e).
+    auto hexNibble = [](char ch) noexcept -> int {
+        if (ch >= '0' && ch <= '9') return ch - '0';
+        if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
+        if (ch >= 'A' && ch <= 'F') return 10 + (ch - 'A');
+        return -1;
+    };
+    for (size_t i = 0; i < trimmed.size(); ++i) {
+        if (trimmed[i] == '%' && i + 2u < trimmed.size()) {
+            const int hi = hexNibble(trimmed[i + 1u]);
+            const int lo = hexNibble(trimmed[i + 2u]);
+            if (hi >= 0 && lo >= 0) {
+                const uint8_t decoded = static_cast<uint8_t>((hi << 4) | lo);
+                if (decoded < 0x20u || decoded == 0x7Fu || decoded == '\\' || decoded == '.') {
+                    return reject("encoded control byte, backslash, or dot-segment in deep link");
+                }
+            }
+        }
     }
 
+    if (trimmed.front() == ':' || (trimmed.size() >= 2u && trimmed[0] == '/' && trimmed[1] == '/')) {
+        return reject("malformed scheme or protocol-relative deep link");
+    }
+
+    const std::string lower = SafeAttributes::toLowerAscii(trimmed);
     const size_t schemeEnd = lower.find("://");
-    if (schemeEnd == std::string::npos) {
+    if (schemeEnd == std::string::npos || schemeEnd == 0) {
         return reject("missing '://' scheme separator");
     }
     const std::string scheme = lower.substr(0, schemeEnd);
-    if (scheme == "javascript" || scheme == "vbscript" || scheme == "data" || scheme == "file") {
+    if (scheme == "javascript" || scheme == "vbscript" || scheme == "data" || scheme == "file"
+        || scheme == "intent" || scheme == "content") {
         return reject("forbidden scheme '" + scheme + "'");
     }
 
@@ -317,7 +344,15 @@ std::optional<std::string> FyreDeepLinkRouter::resolve(
         ? std::string_view("/")
         : afterScheme.substr(pathStart);
 
-    // Reject dot-segment path traversal (. / ..)
+    // Reject empty or dot-segment authority (e.g. fyre://../admin or fyre://./secret).
+    if (authority.empty() || authority == "." || authority == "..") {
+        return reject("empty or dot-segment authority in deep link");
+    }
+    if (authority.find('@') != std::string_view::npos) {
+        return reject("userinfo forbidden in deep link authority");
+    }
+
+    // Reject dot-segment path traversal (. / ..) in path segments.
     const size_t queryOrFrag = rest.find_first_of("?#");
     const std::string_view pathOnly = (queryOrFrag == std::string_view::npos) ? rest : rest.substr(0, queryOrFrag);
     {
@@ -327,8 +362,7 @@ std::optional<std::string> FyreDeepLinkRouter::resolve(
             const std::string_view seg = (slash == std::string_view::npos)
                 ? pathOnly.substr(pos)
                 : pathOnly.substr(pos, slash - pos);
-            const std::string lowerSeg = SafeAttributes::toLowerAscii(seg);
-            if (lowerSeg == "." || lowerSeg == ".." || lowerSeg == "%2e" || lowerSeg == "%2e%2e") {
+            if (seg == "." || seg == "..") {
                 return reject("dot-segment path traversal in deep link");
             }
             if (slash == std::string_view::npos) {
@@ -341,27 +375,28 @@ std::optional<std::string> FyreDeepLinkRouter::resolve(
     // Check custom scheme rewrite first
     if (const auto customIt = m_config.customSchemeToOrigin.find(scheme);
         customIt != m_config.customSchemeToOrigin.end()) {
-        if (authority.find('@') != std::string_view::npos || authority.find(':') != std::string_view::npos) {
-            return reject("userinfo or port override forbidden on custom-scheme rewrite");
+        if (authority.find(':') != std::string_view::npos) {
+            return reject("port override forbidden on custom-scheme rewrite");
         }
         std::string origin = customIt->second;
         while (!origin.empty() && origin.back() == '/') {
             origin.pop_back();
         }
         std::string rewritten = origin;
-        if (!authority.empty()) {
-            rewritten.push_back('/');
-            rewritten.append(authority);
-        }
+        rewritten.push_back('/');
+        rewritten.append(authority);
         if (rest != "/") {
             rewritten.append(rest);
-        } else if (authority.empty()) {
-            rewritten.push_back('/');
         }
-        return rewritten;
+        // Final post-rewrite verification via canonical bridge URL sanitizer.
+        const auto verified = bridge::sanitizeUrl(rewritten, bridge::UrlContext::Navigation);
+        if (!verified.has_value()) {
+            return reject("rewritten deep link failed URL sanitization");
+        }
+        return verified;
     }
 
-    // Standard scheme allowlist check
+    // Standard scheme allowlist check + canonical bridge DeepLink sanitizer.
     const bool schemeAllowed = std::find(
         m_config.allowedSchemes.begin(),
         m_config.allowedSchemes.end(),
@@ -370,8 +405,9 @@ std::optional<std::string> FyreDeepLinkRouter::resolve(
         return reject("scheme '" + scheme + "' not in allowedSchemes");
     }
 
-    if (authority.find('@') != std::string_view::npos) {
-        return reject("userinfo forbidden in deep link authority");
+    const auto verified = bridge::sanitizeUrl(trimmed, bridge::UrlContext::DeepLink);
+    if (!verified.has_value()) {
+        return reject("failed canonical DeepLink URL sanitization");
     }
 
     // Extract host without optional port
@@ -396,7 +432,7 @@ std::optional<std::string> FyreDeepLinkRouter::resolve(
         }
     }
 
-    return std::string(trimmed);
+    return verified;
 }
 
 // ============================================================================

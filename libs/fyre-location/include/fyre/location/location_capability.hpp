@@ -13,6 +13,7 @@ struct GeoPosition {
     double latitude = 0.0;
     double longitude = 0.0;
     double accuracy = 10.0;
+    double timestamp = 0.0; // Unix epoch ms (auto-filled if <= 0)
     std::optional<double> altitude;
     std::optional<double> altitudeAccuracy;
     std::optional<double> heading;
@@ -30,11 +31,13 @@ public:
     [[nodiscard]] std::string invoke(std::string_view method, std::string_view payloadJson) override;
 
     void setProvider(PositionProviderFn provider);
+    void setPermissionDenied(bool denied);
     [[nodiscard]] std::optional<GeoPosition> requestCurrentPosition() const;
 
 private:
     mutable std::mutex m_mutex;
     PositionProviderFn m_provider;
+    bool m_permissionDenied = false;
 };
 
 } // namespace fyre::location

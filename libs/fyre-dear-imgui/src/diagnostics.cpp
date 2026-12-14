@@ -208,6 +208,7 @@ std::vector<std::string_view> FyreDiagnostics::allCanonicalCodes() {
         diag_code::kTagUnknown,
         diag_code::kTagCaseMismatch,
         diag_code::kTagSlotOrReserved,
+        diag_code::kTagReservedEnvelope,
         diag_code::kModUnknown,
         diag_code::kModInvalidArgs,
         diag_code::kModContextViolation,

@@ -4,6 +4,7 @@
 #include "fyre/imgui/capabilities.hpp"
 #include "fyre/imgui/devtools.hpp"
 #include "fyre/imgui/diagnostics.hpp"
+#include "fyre/imgui/dialect.hpp"
 #include "fyre/imgui/element_registry.hpp"
 #include "fyre/imgui/engine.hpp"
 #include "fyre/imgui/headless_rasterizer.hpp"

@@ -24,9 +24,15 @@ if(NOT TARGET imgui_core)
         "${imgui_SOURCE_DIR}/imgui_tables.cpp"
         "${imgui_SOURCE_DIR}/imgui_widgets.cpp"
     )
-    target_include_directories(imgui_core SYSTEM PUBLIC "${imgui_SOURCE_DIR}")
+    set_target_properties(imgui_core PROPERTIES
+        EXPORT_NAME imgui_core
+    )
+    target_include_directories(imgui_core SYSTEM PUBLIC
+        $<BUILD_INTERFACE:${imgui_SOURCE_DIR}>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/fyre/imgui_vendor>
+    )
     target_compile_definitions(imgui_core PUBLIC
-        FYRE_IMGUI_FONTS_DIR="${imgui_SOURCE_DIR}/misc/fonts"
+        $<BUILD_INTERFACE:FYRE_IMGUI_FONTS_DIR="${imgui_SOURCE_DIR}/misc/fonts">
     )
     target_compile_features(imgui_core PUBLIC cxx_std_20)
     if(MSVC)
@@ -58,8 +64,8 @@ if((TARGET PkgConfig::SDL2 OR TARGET SDL2::SDL2) AND OpenGL_FOUND)
             "${imgui_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp"
         )
         target_include_directories(imgui_sdl2_gl3 SYSTEM PUBLIC
-            "${imgui_SOURCE_DIR}"
-            "${imgui_SOURCE_DIR}/backends"
+            $<BUILD_INTERFACE:${imgui_SOURCE_DIR}>
+            $<BUILD_INTERFACE:${imgui_SOURCE_DIR}/backends>
         )
         target_link_libraries(imgui_sdl2_gl3 PUBLIC imgui_core OpenGL::GL)
         if(TARGET PkgConfig::SDL2)

@@ -7,6 +7,22 @@
 
 namespace fyre::imgui {
 
+namespace {
+
+[[nodiscard]] bool hasDotAuthority(std::string_view url) noexcept {
+    const size_t schemeEnd = url.find("://");
+    if (schemeEnd == std::string_view::npos) {
+        return false;
+    }
+    const std::string_view rest = url.substr(schemeEnd + 3u);
+    const size_t authEnd = rest.find_first_of("/?#");
+    const std::string_view authority =
+        (authEnd == std::string_view::npos) ? rest : rest.substr(0, authEnd);
+    return authority == "." || authority == "..";
+}
+
+} // namespace
+
 std::string_view SafeAttributes::trimAscii(std::string_view sv) noexcept {
     while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
         sv.remove_prefix(1);
@@ -27,6 +43,26 @@ std::string SafeAttributes::toLowerAscii(std::string_view sv) {
     return out;
 }
 
+bool SafeAttributes::equalsIgnoreCaseAscii(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        char ca = a[i];
+        char cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') {
+            ca = static_cast<char>(ca - 'A' + 'a');
+        }
+        if (cb >= 'A' && cb <= 'Z') {
+            cb = static_cast<char>(cb - 'A' + 'a');
+        }
+        if (ca != cb) {
+            return false;
+        }
+    }
+    return true;
+}
+
 double SafeAttributes::parseFiniteDouble(
     std::string_view raw,
     double fallback,
@@ -38,10 +74,29 @@ double SafeAttributes::parseFiniteDouble(
         return fallback;
     }
 
-    // Reject hex floats (0x / 0X), NaN, Inf explicitly
-    const std::string lower = toLowerAscii(trimmed);
-    if (lower.rfind("0x", 0) == 0 || lower.rfind("-0x", 0) == 0 || lower.rfind("+0x", 0) == 0
-        || lower.find("nan") != std::string::npos || lower.find("inf") != std::string::npos) {
+    // Fast stack buffer for typical numeric strings to avoid heap allocations on hot paths.
+    char stackBuf[64]{};
+    std::string heapBuf;
+    const char* cstr = nullptr;
+    size_t len = trimmed.size();
+    if (len < sizeof(stackBuf)) {
+        for (size_t i = 0; i < len; ++i) {
+            char c = trimmed[i];
+            if (c >= 'A' && c <= 'Z') {
+                c = static_cast<char>(c - 'A' + 'a');
+            }
+            stackBuf[i] = c;
+        }
+        stackBuf[len] = '\0';
+        cstr = stackBuf;
+    } else {
+        heapBuf = toLowerAscii(trimmed);
+        cstr = heapBuf.c_str();
+    }
+
+    const std::string_view lower(cstr, len);
+    if (lower.starts_with("0x") || lower.starts_with("-0x") || lower.starts_with("+0x")
+        || lower.find("nan") != std::string_view::npos || lower.find("inf") != std::string_view::npos) {
         if (diag != nullptr) {
             diag->emit(
                 DiagnosticSeverity::Warning,
@@ -54,8 +109,8 @@ double SafeAttributes::parseFiniteDouble(
     }
 
     char* endPtr = nullptr;
-    const double val = std::strtod(lower.c_str(), &endPtr);
-    if (endPtr != lower.c_str() + lower.size() || !std::isfinite(val)) {
+    const double val = std::strtod(cstr, &endPtr);
+    if (endPtr != cstr + len || !std::isfinite(val)) {
         if (diag != nullptr) {
             diag->emit(
                 DiagnosticSeverity::Warning,
@@ -99,7 +154,7 @@ ClosedRange SafeAttributes::parseClosedRange(
     double minVal = defaultMin;
     double maxVal = defaultMax;
 
-    if (const auto it = attrs.find("in"); it != attrs.end()) {
+    if (const auto it = attrs.find(std::string_view("in")); it != attrs.end()) {
         const std::string_view sv = trimAscii(it->second);
         size_t sep = sv.find("...");
         size_t sepLen = 3;
@@ -120,10 +175,10 @@ ClosedRange SafeAttributes::parseClosedRange(
         }
     }
 
-    if (const auto it = attrs.find("min"); it != attrs.end()) {
+    if (const auto it = attrs.find(std::string_view("min")); it != attrs.end()) {
         minVal = parseFiniteDouble(it->second, minVal, diag, nodeSummary, "min");
     }
-    if (const auto it = attrs.find("max"); it != attrs.end()) {
+    if (const auto it = attrs.find(std::string_view("max")); it != attrs.end()) {
         maxVal = parseFiniteDouble(it->second, maxVal, diag, nodeSummary, "max");
     }
 
@@ -143,105 +198,83 @@ ClosedRange SafeAttributes::parseClosedRange(
 
 std::optional<std::string> SafeAttributes::sanitizeUrl(
     std::string_view raw,
+    bridge::UrlContext context,
+    FyreDiagnostics* diag,
+    std::string_view nodeSummary,
+    std::string_view attrName) {
+    if (raw.empty()) {
+        return std::nullopt;
+    }
+
+    auto sanitized = bridge::sanitizeUrl(raw, context);
+    if (!sanitized.has_value() || hasDotAuthority(*sanitized)) {
+        if (diag != nullptr) {
+            diag->emit(
+                DiagnosticSeverity::Warning,
+                DiagnosticCategory::Attribute,
+                diag_code::kAttrInvalid,
+                "Rejected unsafe or disallowed URL in attribute '" + std::string(attrName) + "'",
+                nodeSummary.empty() ? std::nullopt : std::optional<std::string>(nodeSummary));
+        }
+        return std::nullopt;
+    }
+    return sanitized;
+}
+
+std::optional<std::string> SafeAttributes::sanitizeUrl(
+    std::string_view raw,
     bool allowDataScheme,
     FyreDiagnostics* diag,
     std::string_view nodeSummary,
     std::string_view attrName) {
-    const std::string_view trimmed = trimAscii(raw);
-    if (trimmed.empty()) {
-        return std::nullopt;
+    if (allowDataScheme) {
+        return sanitizeUrl(raw, bridge::UrlContext::Image, diag, nodeSummary, attrName);
     }
-
-    // Reject control bytes, null bytes, backslashes, %00, %5c, and dot-segment path traversal
-    for (unsigned char c : trimmed) {
-        if (c < 0x20u || c == 0x7Fu || c == '\\') {
-            if (diag != nullptr) {
-                diag->emit(
-                    DiagnosticSeverity::Warning,
-                    DiagnosticCategory::Attribute,
-                    diag_code::kAttrInvalid,
-                    "Unsafe control character or backslash in URL attribute '" + std::string(attrName) + "'",
-                    nodeSummary.empty() ? std::nullopt : std::optional<std::string>(nodeSummary));
-            }
-            return std::nullopt;
-        }
+    // For navigation/link contexts, allow http/https/fyre/relative via Navigation or mailto/tel via Link.
+    if (auto nav = bridge::sanitizeUrl(raw, bridge::UrlContext::Navigation);
+        nav.has_value() && !hasDotAuthority(*nav)) {
+        return nav;
     }
-
-    const std::string lower = toLowerAscii(trimmed);
-    if (lower.find("%00") != std::string::npos || lower.find("%5c") != std::string::npos
-        || lower.find("/../") != std::string::npos || lower.find("/./") != std::string::npos
-        || lower.rfind("../", 0) == 0 || lower.ends_with("/..") || lower == "..") {
-        if (diag != nullptr) {
-            diag->emit(
-                DiagnosticSeverity::Warning,
-                DiagnosticCategory::Attribute,
-                diag_code::kAttrInvalid,
-                "Path traversal or encoded null/backslash rejected in URL attribute '" + std::string(attrName) + "'",
-                nodeSummary.empty() ? std::nullopt : std::optional<std::string>(nodeSummary));
-        }
-        return std::nullopt;
+    if (auto link = bridge::sanitizeUrl(raw, bridge::UrlContext::Link);
+        link.has_value() && !hasDotAuthority(*link)) {
+        return link;
     }
-
-    // Allow relative paths starting with '/' or '#'
-    if (trimmed.front() == '/' || trimmed.front() == '#') {
-        if (trimmed.size() >= 2 && trimmed[0] == '/' && trimmed[1] == '/') {
-            if (diag != nullptr) {
-                diag->emit(
-                    DiagnosticSeverity::Warning,
-                    DiagnosticCategory::Attribute,
-                    diag_code::kAttrInvalid,
-                    "Protocol-relative URL rejected in attribute '" + std::string(attrName) + "'",
-                    nodeSummary.empty() ? std::nullopt : std::optional<std::string>(nodeSummary));
-            }
-            return std::nullopt;
-        }
-        return std::string(trimmed);
+    if (diag != nullptr) {
+        diag->emit(
+            DiagnosticSeverity::Warning,
+            DiagnosticCategory::Attribute,
+            diag_code::kAttrInvalid,
+            "Rejected unsafe or disallowed URL in attribute '" + std::string(attrName) + "'",
+            nodeSummary.empty() ? std::nullopt : std::optional<std::string>(nodeSummary));
     }
-
-    const size_t colon = lower.find(':');
-    if (colon == std::string::npos) {
-        return std::string(trimmed); // relative path
-    }
-
-    const std::string scheme = lower.substr(0, colon);
-    const bool allowed = (scheme == "http" || scheme == "https" || scheme == "fyre"
-                          || (allowDataScheme && scheme == "data"));
-    if (!allowed) {
-        if (diag != nullptr) {
-            diag->emit(
-                DiagnosticSeverity::Warning,
-                DiagnosticCategory::Attribute,
-                diag_code::kAttrInvalid,
-                "Forbidden URL scheme '" + scheme + ":' in attribute '" + std::string(attrName) + "'",
-                nodeSummary.empty() ? std::nullopt : std::optional<std::string>(nodeSummary));
-        }
-        return std::nullopt;
-    }
-    return std::string(trimmed);
+    return std::nullopt;
 }
 
 bool SafeAttributes::parsePresenceBool(const AttributeMap& attrs, std::string_view attrName) {
-    const auto it = attrs.find(std::string(attrName));
+    const auto it = attrs.find(attrName);
     if (it == attrs.end()) {
         return false;
     }
-    const std::string lower = toLowerAscii(trimAscii(it->second));
-    if (lower == "false" || lower == "0") {
+    const std::string_view val = trimAscii(it->second);
+    if (equalsIgnoreCaseAscii(val, "false") || val == "0") {
         return false;
     }
-    return lower.empty() || lower == "true" || lower == "1" || lower == toLowerAscii(attrName);
+    return val.empty()
+        || equalsIgnoreCaseAscii(val, "true")
+        || val == "1"
+        || equalsIgnoreCaseAscii(val, attrName);
 }
 
 bool SafeAttributes::parseExplicitBool(const AttributeMap& attrs, std::string_view attrName, bool fallback) {
-    const auto it = attrs.find(std::string(attrName));
+    const auto it = attrs.find(attrName);
     if (it == attrs.end()) {
         return fallback;
     }
-    const std::string lower = toLowerAscii(trimAscii(it->second));
-    if (lower == "true") {
+    const std::string_view val = trimAscii(it->second);
+    if (equalsIgnoreCaseAscii(val, "true")) {
         return true;
     }
-    if (lower == "false") {
+    if (equalsIgnoreCaseAscii(val, "false")) {
         return false;
     }
     return fallback;
@@ -255,65 +288,65 @@ AriaMetadata SafeAttributes::parseAria(
     AriaMetadata aria;
     aria.role = std::string(defaultRole);
 
-    if (const auto it = attrs.find("role"); it != attrs.end()) {
+    if (const auto it = attrs.find(std::string_view("role")); it != attrs.end()) {
         const std::string r = toLowerAscii(trimAscii(it->second));
         if (!r.empty()) {
             aria.role = r;
         }
     }
-    if (const auto it = attrs.find("aria-label"); it != attrs.end()) {
+    if (const auto it = attrs.find(std::string_view("aria-label")); it != attrs.end()) {
         aria.label = it->second;
     }
-    if (const auto it = attrs.find("aria-hint"); it != attrs.end()) {
+    if (const auto it = attrs.find(std::string_view("aria-hint")); it != attrs.end()) {
         aria.hint = it->second;
-    } else if (const auto dit = attrs.find("aria-description"); dit != attrs.end()) {
+    } else if (const auto dit = attrs.find(std::string_view("aria-description")); dit != attrs.end()) {
         aria.hint = dit->second;
     }
     aria.hidden = parseExplicitBool(attrs, "aria-hidden", false);
 
-    if (const auto it = attrs.find("aria-level"); it != attrs.end()) {
+    if (const auto it = attrs.find(std::string_view("aria-level")); it != attrs.end()) {
         const double lvl = parseFiniteDouble(it->second, 0.0, diag, nodeSummary, "aria-level");
         if (lvl >= 1.0 && lvl <= 6.0) {
             aria.level = static_cast<int>(std::lround(lvl));
         }
     }
-    if (const auto it = attrs.find("aria-checked"); it != attrs.end()) {
+    if (const auto it = attrs.find(std::string_view("aria-checked")); it != attrs.end()) {
         const std::string c = toLowerAscii(trimAscii(it->second));
         if (c == "true" || c == "false" || c == "mixed") {
             aria.checked = c;
         }
     }
-    if (attrs.contains("aria-selected")) {
+    if (attrs.contains(std::string_view("aria-selected"))) {
         aria.selected = parseExplicitBool(attrs, "aria-selected", false);
     }
-    if (attrs.contains("aria-expanded")) {
+    if (attrs.contains(std::string_view("aria-expanded"))) {
         aria.expanded = parseExplicitBool(attrs, "aria-expanded", false);
     }
-    if (attrs.contains("aria-disabled")) {
+    if (attrs.contains(std::string_view("aria-disabled"))) {
         aria.disabled = parseExplicitBool(attrs, "aria-disabled", false);
     }
-    if (const auto it = attrs.find("aria-valuenow"); it != attrs.end()) {
+    if (const auto it = attrs.find(std::string_view("aria-valuenow")); it != attrs.end()) {
         const double v = parseFiniteDouble(it->second, std::nan(""), diag, nodeSummary, "aria-valuenow");
         if (std::isfinite(v)) {
             aria.valueNow = v;
         }
     }
-    if (const auto it = attrs.find("aria-valuemin"); it != attrs.end()) {
+    if (const auto it = attrs.find(std::string_view("aria-valuemin")); it != attrs.end()) {
         const double v = parseFiniteDouble(it->second, std::nan(""), diag, nodeSummary, "aria-valuemin");
         if (std::isfinite(v)) {
             aria.valueMin = v;
         }
     }
-    if (const auto it = attrs.find("aria-valuemax"); it != attrs.end()) {
+    if (const auto it = attrs.find(std::string_view("aria-valuemax")); it != attrs.end()) {
         const double v = parseFiniteDouble(it->second, std::nan(""), diag, nodeSummary, "aria-valuemax");
         if (std::isfinite(v)) {
             aria.valueMax = v;
         }
     }
-    if (const auto it = attrs.find("aria-valuetext"); it != attrs.end()) {
+    if (const auto it = attrs.find(std::string_view("aria-valuetext")); it != attrs.end()) {
         aria.valueText = it->second;
     }
-    if (const auto it = attrs.find("aria-live"); it != attrs.end()) {
+    if (const auto it = attrs.find(std::string_view("aria-live")); it != attrs.end()) {
         const std::string l = toLowerAscii(trimAscii(it->second));
         if (l == "off" || l == "polite" || l == "assertive") {
             aria.live = l;

@@ -89,9 +89,32 @@ ShowcaseController::ShowcaseController(ShowcaseOptions options)
 }
 
 ShowcaseController::~ShowcaseController() {
+    shutdown();
+}
+
+void ShowcaseController::shutdown() {
+    if (m_brandTextureId != ImTextureID_Invalid && m_textureDestroyer) {
+        m_textureDestroyer(static_cast<uint64_t>(m_brandTextureId));
+    }
+    m_brandTextureId = ImTextureID_Invalid;
+    m_brandImage.reset();
+    if (m_mockHost) {
+        m_mockHost->setInputHook({});
+        m_mockHost->setDialogHook({});
+    }
     if (m_engine) {
+        m_engine->setNavigationObserver({});
+        if (auto* tab = activeTab()) {
+            tab->renderer().setTextureUploader({});
+        }
+        m_engine->imageLoader().clearCache();
+        m_engine->imageLoader().flushPendingTextureDestroys();
+        m_engine->imageLoader().setTextureDestroyer({});
         m_engine->shutdown();
     }
+    m_textureUploader = {};
+    m_textureDestroyer = {};
+    m_tabId = bridge::kInvalidTabId;
 }
 
 void ShowcaseController::applyFyreImGuiTheme(bool darkMode) {
@@ -189,7 +212,7 @@ void ShowcaseController::registerAllRoutesAndStylesheets() {
         /*offlineCached=*/true);
     (void)m_mockHost->registerStylesheet(
         "/styles/dear-imgui.vss",
-        bridge::kVssMediaType,
+        imgui::kVssMediaType,
         dearImGuiDialectVss(),
         /*offlineCached=*/true);
 
@@ -220,10 +243,10 @@ void ShowcaseController::registerAllRoutesAndStylesheets() {
 }
 
 bool ShowcaseController::boot() {
-    m_mockHost = std::make_shared<bridge::LocalVmlMockHost>(bridge::kDialectName);
+    m_mockHost = std::make_shared<bridge::LocalVmlMockHost>(imgui::kDialectName);
 
     imgui::FyreEngineConfig cfg;
-    cfg.initialProfile = bridge::ClientProfile::dearImGuiDefault(
+    cfg.initialProfile = imgui::makeDearImGuiDefaultProfile(
         m_options.initialTarget,
         m_options.initialTheme,
         m_options.viewportWidth,
@@ -298,6 +321,7 @@ bool ShowcaseController::boot() {
             m_options.scale,
             60.0,
         });
+        tab->setCssEnv(bridge::CSSEnv{0.0, 0.0, 0.0, 0.0, 0.0});
         if (m_textureUploader) {
             tab->renderer().setTextureUploader(m_textureUploader);
         }
@@ -312,6 +336,9 @@ imgui::FyreTabSession* ShowcaseController::activeTab() noexcept {
 }
 
 void ShowcaseController::setTextureUploader(imgui::TextureUploadFn uploader) {
+    if (m_brandTextureId != ImTextureID_Invalid && m_textureDestroyer) {
+        m_textureDestroyer(static_cast<uint64_t>(m_brandTextureId));
+    }
     m_textureUploader = std::move(uploader);
     m_brandTextureId = ImTextureID_Invalid;
     if (auto* tab = activeTab()) {
@@ -320,6 +347,10 @@ void ShowcaseController::setTextureUploader(imgui::TextureUploadFn uploader) {
 }
 
 void ShowcaseController::setTextureDestroyer(imgui::TextureDestroyFn destroyer) {
+    if (!destroyer && m_brandTextureId != ImTextureID_Invalid && m_textureDestroyer) {
+        m_textureDestroyer(static_cast<uint64_t>(m_brandTextureId));
+        m_brandTextureId = ImTextureID_Invalid;
+    }
     m_textureDestroyer = std::move(destroyer);
     if (m_engine) {
         m_engine->imageLoader().setTextureDestroyer(m_textureDestroyer);
@@ -408,6 +439,7 @@ void ShowcaseController::updateViewport(int width, int height, double scale, dou
 
     if (auto* tab = activeTab()) {
         tab->setViewport({static_cast<double>(w), static_cast<double>(h), s, hz});
+        tab->setCssEnv(bridge::CSSEnv{0.0, 0.0, 0.0, 0.0, 0.0});
     }
     if (m_currentRoute == "/device-native") {
         navigateToRoute("/device-native");

@@ -41,11 +41,10 @@ enum class ModifierContextKind : uint8_t {
 };
 
 struct ModifierArg {
-    std::string label; // Optional named label (e.g. "isPresented" in sheet(isPresented: $open))
+    std::string label; // Optional named label (e.g. "isPresented" in sheet(isPresented: attr(showSheet, false), content: :slot))
     std::string raw;   // Trimmed raw value expression (quotes stripped if string literal)
     bool isString = false;
-    bool isBinding = false; // Starts with '$'
-    bool isSlot = false;    // Starts with ':'
+    bool isSlot = false; // Starts with ':'
 };
 
 struct ModifierCall {
@@ -106,17 +105,17 @@ struct ResolvedImGuiStyle {
     std::optional<float> tabRounding;
     std::optional<float> alpha;
 
-    // Behavior & interaction modifiers
+    // Behavior & interaction modifiers (strictly unidirectional — zero two-way bindings!)
     bool disabled = false;
     bool hidden = false;
     std::optional<std::string> tooltip;
     std::optional<std::string> tapEventName;
     std::optional<std::string> hoverEventName;
-    std::optional<std::string> sheetBindingAttr;
+    std::optional<bool> sheetPresented;
     std::optional<std::string> sheetSlotName;
-    std::optional<std::string> coverBindingAttr;
+    std::optional<bool> coverPresented;
     std::optional<std::string> coverSlotName;
-    std::optional<std::string> searchBindingAttr;
+    std::optional<std::string> searchText;
     std::optional<std::string> explicitId;
 
     // Text-specific (VSS §11)
@@ -167,6 +166,7 @@ struct ParseChainResult {
 // Native Dear ImGui ModifierParser (SPEC.md §6)
 // Zero external dependencies, 512-entry generation-invalidated LRU cache,
 // hard DoS budgets (32 KiB / 128 mods / 64 depth / 1,024 AST / 32 issues),
+// strict rejection of legacy '$' two-way binding syntax, full CSS Values 5 one-way attr(),
 // VSS §11 context partitioning, and lock-free @supports probe.
 class ImGuiModifierParser {
 public:
@@ -201,6 +201,11 @@ public:
     [[nodiscard]] static bool probeSupports(
         std::string_view statement,
         const std::unordered_set<std::string>* customModifierNames = nullptr);
+
+    // Evaluates one-way CSS Values 5 attr(name [type(<type>)][, fallback]) against node attributes.
+    [[nodiscard]] static std::string expandDynamicAttr(
+        std::string_view rawExpr,
+        const AttributeMap& nodeAttributes);
 
     // Color & value parsers exposed for reuse in renderer & tests.
     [[nodiscard]] static std::optional<RgbaColor> parseColor(std::string_view raw);
@@ -243,10 +248,6 @@ private:
         const ModifierCall& call,
         ResolvedImGuiStyle& style,
         bool validateOnly);
-
-    static std::string expandDynamicAttr(
-        std::string_view rawExpr,
-        const AttributeMap& nodeAttributes);
 
     mutable std::mutex m_cacheMutex;
     mutable LruList m_lruList;

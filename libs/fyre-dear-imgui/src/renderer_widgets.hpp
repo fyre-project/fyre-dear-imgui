@@ -14,6 +14,15 @@ namespace fyre::imgui::detail {
 [[nodiscard]] ImU32 toImU32(const RgbaColor& c) noexcept;
 [[nodiscard]] std::string rgbaToHexPreservingAlpha(const float rgba[4]);
 
+// Escapes '##' / '###' runs in untrusted user text so Dear ImGui cannot misinterpret them as ID overrides.
+[[nodiscard]] std::string sanitizeImGuiLabel(std::string_view raw);
+
+// Builds a safe Dear ImGui label combining sanitized visible text with an internal trusted "##suffix_<id>".
+[[nodiscard]] std::string formatSafeWidgetLabel(
+    std::string_view visibleText,
+    std::string_view suffixTag,
+    bridge::NodeId id);
+
 // Resizable std::string wrappers over Dear ImGui InputText* (ImGuiInputTextFlags_CallbackResize)
 bool inputTextStdString(
     const char* label,
@@ -47,13 +56,14 @@ bool renderToggleSwitch(
     const ResolvedImGuiStyle& style,
     const RenderContext& ctx);
 
-// ISO-8601 date validation (YYYY-MM-DD, leap-year aware)
+// ISO-8601 date validation (YYYY-MM-DD, leap-year aware) + live local date lookup
 struct IsoDate {
     int year = 2026;
-    int month = 12;
-    int day = 13;
+    int month = 1;
+    int day = 1;
 };
 
+[[nodiscard]] IsoDate todayIsoDate() noexcept;
 [[nodiscard]] bool parseIsoDate(std::string_view sv, IsoDate& out) noexcept;
 [[nodiscard]] std::string formatIsoDate(const IsoDate& d);
 [[nodiscard]] int daysInMonth(int year, int month) noexcept;
@@ -67,18 +77,20 @@ std::string renderDatePickerControl(
     std::string& editBuf,
     DatePickerPopupState& popupState);
 
-// Renders <Canvas> draw commands (DSL or JSON array) + optional positioned child shapes.
+// Renders <Canvas> using cached pre-parsed draw commands (zero per-frame JSON/DSL reparsing!).
 void renderCanvasWidget(
     const FyreNode& node,
     const ResolvedImGuiStyle& style,
     RenderContext& ctx,
+    CachedCanvasData& cache,
     float w,
     float h);
 
-// Renders <Markdown> (# headings, - bullets, --- divider, **bold**, *italic*, `inline code`).
+// Renders <Markdown> using cached pre-parsed blocks & spans (zero per-frame splitting/parsing!).
 void renderMarkdownBlock(
     std::string_view markdown,
     const ResolvedImGuiStyle& style,
-    const RenderContext& ctx);
+    const RenderContext& ctx,
+    CachedMarkdownData& cache);
 
 } // namespace fyre::imgui::detail

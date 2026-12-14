@@ -1,0 +1,16 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+
+find_dependency(Threads)
+find_dependency(ZLIB)
+
+# Locate companion fyre-bridge package (prefer sibling install prefix first).
+set(_fyre_prev_prefix "${CMAKE_PREFIX_PATH}")
+list(PREPEND CMAKE_PREFIX_PATH "${CMAKE_CURRENT_LIST_DIR}/..")
+find_dependency(fyre-bridge 0.3.0 CONFIG)
+set(CMAKE_PREFIX_PATH "${_fyre_prev_prefix}")
+
+include("${CMAKE_CURRENT_LIST_DIR}/fyre-dear-imguiTargets.cmake")
+
+check_required_components(fyre-dear-imgui)

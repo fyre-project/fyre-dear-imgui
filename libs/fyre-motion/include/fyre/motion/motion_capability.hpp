@@ -33,11 +33,13 @@ public:
     [[nodiscard]] std::string invoke(std::string_view method, std::string_view payloadJson) override;
 
     void setProvider(MotionProviderFn provider);
+    void setPermissionDenied(bool denied);
     [[nodiscard]] std::optional<MotionSample> requestCurrentMotion() const;
 
 private:
     mutable std::mutex m_mutex;
     MotionProviderFn m_provider;
+    bool m_permissionDenied = false;
 };
 
 } // namespace fyre::motion

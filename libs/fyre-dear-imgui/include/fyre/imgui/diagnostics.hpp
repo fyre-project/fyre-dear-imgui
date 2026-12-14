@@ -12,11 +12,12 @@
 
 namespace fyre::imgui {
 
-// All 22 normative FYRE-* diagnostic codes (SPEC.md §11.1)
+// All 23 normative FYRE-* diagnostic codes (SPEC.md §11.1)
 namespace diag_code {
 inline constexpr std::string_view kTagUnknown = "FYRE-TAG-001";
 inline constexpr std::string_view kTagCaseMismatch = "FYRE-TAG-002";
 inline constexpr std::string_view kTagSlotOrReserved = "FYRE-TAG-003";
+inline constexpr std::string_view kTagReservedEnvelope = "FYRE-TAG-004";
 inline constexpr std::string_view kModUnknown = "FYRE-MOD-001";
 inline constexpr std::string_view kModInvalidArgs = "FYRE-MOD-002";
 inline constexpr std::string_view kModContextViolation = "FYRE-MOD-003";

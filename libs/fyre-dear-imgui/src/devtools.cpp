@@ -5,11 +5,93 @@
 #include "fyre/bridge/bridge.hpp"
 #include "fyre/imgui/engine.hpp"
 #include "fyre/imgui/json_utils.hpp"
+#include "fyre/imgui/safe_attributes.hpp"
 #include "imgui.h"
 
+#include <array>
 #include <cstdio>
+#include <fstream>
+#include <random>
 
 namespace fyre::imgui {
+
+namespace {
+
+[[nodiscard]] std::string generateCsprngToken256Hex() {
+    std::array<uint8_t, 32> bytes{};
+    bool filled = false;
+#if !defined(_WIN32)
+    std::ifstream urandom("/dev/urandom", std::ios::binary);
+    if (urandom) {
+        urandom.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        filled = static_cast<size_t>(urandom.gcount()) == bytes.size();
+    }
+#endif
+    if (!filled) {
+        std::random_device rd;
+        for (size_t i = 0; i < bytes.size(); i += 4u) {
+            const uint32_t v = rd();
+            bytes[i + 0u] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+            bytes[i + 1u] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+            bytes[i + 2u] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+            bytes[i + 3u] = static_cast<uint8_t>(v & 0xFFu);
+        }
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(64u);
+    for (uint8_t b : bytes) {
+        out.push_back(kHex[(b >> 4u) & 0x0Fu]);
+        out.push_back(kHex[b & 0x0Fu]);
+    }
+    return out;
+}
+
+[[nodiscard]] bool constantTimeEqual(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    unsigned char diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        diff |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
+    }
+    return diff == 0;
+}
+
+[[nodiscard]] bool isLoopbackOriginHeader(std::string_view origin) noexcept {
+    if (origin.empty()) {
+        return true; // Non-browser native clients / curl omit Origin.
+    }
+    const std::string_view trimmed = SafeAttributes::trimAscii(origin);
+    if (trimmed.empty()) {
+        return true;
+    }
+    size_t pos = 0;
+    if (SafeAttributes::equalsIgnoreCaseAscii(trimmed.substr(0, std::min<size_t>(7u, trimmed.size())), "http://")) {
+        pos = 7u;
+    } else if (SafeAttributes::equalsIgnoreCaseAscii(trimmed.substr(0, std::min<size_t>(8u, trimmed.size())), "https://")) {
+        pos = 8u;
+    } else {
+        return false;
+    }
+    const std::string_view rest = trimmed.substr(pos);
+    if (rest.find('/') != std::string_view::npos || rest.find('@') != std::string_view::npos) {
+        return false;
+    }
+    std::string_view host = rest;
+    if (!rest.empty() && rest.front() == '[') {
+        const size_t close = rest.find(']');
+        if (close == std::string_view::npos) {
+            return false;
+        }
+        host = rest.substr(1u, close - 1u);
+    } else if (const size_t colon = rest.rfind(':'); colon != std::string_view::npos) {
+        host = rest.substr(0, colon);
+    }
+    return DevToolsServer::isLoopbackHost(host);
+}
+
+} // namespace
 
 DevToolsServer::DevToolsServer(FyreEngine& engine)
     : m_engine(engine) {}
@@ -18,8 +100,29 @@ DevToolsServer::~DevToolsServer() {
     stop();
 }
 
+bool DevToolsServer::isLoopbackHost(std::string_view host) noexcept {
+    const std::string_view trimmed = SafeAttributes::trimAscii(host);
+    return trimmed == "127.0.0.1"
+        || SafeAttributes::equalsIgnoreCaseAscii(trimmed, "localhost")
+        || trimmed == "::1"
+        || trimmed == "[::1]";
+}
+
 bool DevToolsServer::start(const bridge::DevToolsOptions& options, bridge::DevToolsInfo& outInfo) {
-    const bridge::Status st = m_engine.host().startDevTools(options, m_info);
+    const std::string host = options.host.empty() ? "127.0.0.1" : options.host;
+    if (!isLoopbackHost(host)) {
+        m_engine.diagnostics().emit(
+            DiagnosticSeverity::Error,
+            DiagnosticCategory::General,
+            diag_code::kDevToolsFailed,
+            "Rejected non-loopback DevTools bind host '" + host + "'; only 127.0.0.1 / localhost / ::1 permitted");
+        return false;
+    }
+
+    bridge::DevToolsOptions safeOpts = options;
+    safeOpts.host = host;
+
+    const bridge::Status st = m_engine.host().startDevTools(safeOpts, m_info);
     if (st != bridge::Status::Ok) {
         m_engine.diagnostics().emit(
             DiagnosticSeverity::Warning,
@@ -28,6 +131,7 @@ bool DevToolsServer::start(const bridge::DevToolsOptions& options, bridge::DevTo
             "Embedded DevTools server failed to start; try ephemeral port=0");
         return false;
     }
+    m_authToken = generateCsprngToken256Hex();
     m_active = m_info.active;
     outInfo = m_info;
     return m_active;
@@ -38,7 +142,47 @@ void DevToolsServer::stop() {
         m_engine.host().stopDevTools();
         m_active = false;
         m_info.active = false;
+        m_authToken.clear();
     }
+}
+
+int DevToolsServer::authorizeRequest(
+    std::string_view authorizationHeader,
+    std::string_view originHeader) const noexcept {
+    if (!isLoopbackOriginHeader(originHeader)) {
+        return 403;
+    }
+    if (!m_active || m_authToken.empty()) {
+        return 401;
+    }
+    const std::string_view trimmed = SafeAttributes::trimAscii(authorizationHeader);
+    static constexpr std::string_view kBearer = "Bearer ";
+    if (trimmed.size() <= kBearer.size()
+        || !SafeAttributes::equalsIgnoreCaseAscii(trimmed.substr(0, kBearer.size()), kBearer)) {
+        return 401;
+    }
+    const std::string_view suppliedToken = SafeAttributes::trimAscii(trimmed.substr(kBearer.size()));
+    if (!constantTimeEqual(suppliedToken, m_authToken)) {
+        return 401;
+    }
+    return 200;
+}
+
+std::string DevToolsServer::dispatchAuthorizedMcpTool(
+    std::string_view toolName,
+    std::string_view argumentsJson,
+    std::string_view authorizationHeader,
+    std::string_view originHeader,
+    bridge::TabId activeTabId,
+    int& outHttpStatus) {
+    outHttpStatus = authorizeRequest(authorizationHeader, originHeader);
+    if (outHttpStatus == 403) {
+        return "{\"error\":\"Forbidden cross-origin request\"}";
+    }
+    if (outHttpStatus != 200) {
+        return "{\"error\":\"Unauthorized: missing or invalid Bearer token\"}";
+    }
+    return dispatchMcpTool(toolName, argumentsJson, activeTabId);
 }
 
 std::string DevToolsServer::dispatchMcpTool(

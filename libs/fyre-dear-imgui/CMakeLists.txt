@@ -1,4 +1,5 @@
 add_library(fyre_dear_imgui STATIC
+    include/fyre/imgui/dialect.hpp
     include/fyre/imgui/diagnostics.hpp
     include/fyre/imgui/json_utils.hpp
     include/fyre/imgui/sha256.hpp
@@ -35,10 +36,16 @@ add_library(fyre_dear_imgui STATIC
 
 add_library(fyre::dear_imgui ALIAS fyre_dear_imgui)
 
+set_target_properties(fyre_dear_imgui PROPERTIES
+    EXPORT_NAME dear_imgui
+    OUTPUT_NAME fyre_dear_imgui
+    VERSION ${PROJECT_VERSION}
+)
+
 target_include_directories(fyre_dear_imgui
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<INSTALL_INTERFACE:include>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 
 target_compile_features(fyre_dear_imgui PUBLIC cxx_std_20)
@@ -50,7 +57,7 @@ target_link_libraries(fyre_dear_imgui
         fyre::imgui_core
     PRIVATE
         ZLIB::ZLIB
-        fyre_compile_options
+        $<BUILD_INTERFACE:fyre_compile_options>
 )
 
 if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/fyre_dear_imgui_tests.cpp")

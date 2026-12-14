@@ -36,13 +36,14 @@ struct ShowcaseOptions {
     std::filesystem::path brandIconPath;
 };
 
-// End-to-end 16-Route Showcase Controller powered by crane-mock v0.2.0.
+// End-to-end 16-Route Showcase Controller powered by crane-mock v0.3.0 & fyre-bridge-cpp.
 class ShowcaseController {
 public:
     explicit ShowcaseController(ShowcaseOptions options = {});
     ~ShowcaseController();
 
     bool boot();
+    void shutdown();
 
     void navigateToRoute(std::string_view path);
     void setTargetPreset(std::string_view target);

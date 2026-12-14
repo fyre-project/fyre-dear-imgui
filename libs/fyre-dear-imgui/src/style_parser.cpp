@@ -1,5 +1,7 @@
 #include "fyre/imgui/style_parser.hpp"
 
+#include "fyre/bridge/url_sanitizer.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -45,31 +47,99 @@ bool parseFloatStrict(std::string_view sv, float& out) {
     if (sv.empty()) {
         return false;
     }
-    std::string lower = SafeAttributes::toLowerAscii(sv);
-    if (lower.rfind("0x", 0) == 0 || lower.find("nan") != std::string::npos
-        || lower.find("inf") != std::string::npos) {
+    char stackBuf[64]{};
+    std::string heapBuf;
+    const char* cstr = nullptr;
+    const size_t len = sv.size();
+    if (len < sizeof(stackBuf)) {
+        for (size_t i = 0; i < len; ++i) {
+            char c = sv[i];
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            stackBuf[i] = c;
+        }
+        stackBuf[len] = '\0';
+        cstr = stackBuf;
+    } else {
+        heapBuf = SafeAttributes::toLowerAscii(sv);
+        cstr = heapBuf.c_str();
+    }
+
+    const std::string_view lower(cstr, len);
+    if (lower.starts_with("0x") || lower.starts_with("-0x") || lower.starts_with("+0x")
+        || lower.find("nan") != std::string_view::npos
+        || lower.find("inf") != std::string_view::npos) {
         return false;
     }
     char* end = nullptr;
-    const double v = std::strtod(lower.c_str(), &end);
-    if (end != lower.c_str() + lower.size() || !std::isfinite(v)) {
+    const double v = std::strtod(cstr, &end);
+    if (end != cstr + len || !std::isfinite(v)) {
         return false;
     }
     out = static_cast<float>(v);
     return true;
 }
 
-bool parseBoolStrict(std::string_view sv, bool& out) {
-    const std::string lower = SafeAttributes::toLowerAscii(SafeAttributes::trimAscii(sv));
-    if (lower == "true" || lower == "1" || lower == "yes") {
+bool parseIntegerStrict(std::string_view sv, int64_t& out) noexcept {
+    sv = SafeAttributes::trimAscii(sv);
+    if (sv.empty()) {
+        return false;
+    }
+    size_t i = 0;
+    bool neg = false;
+    if (sv[i] == '+' || sv[i] == '-') {
+        neg = (sv[i] == '-');
+        ++i;
+    }
+    if (i >= sv.size()) {
+        return false;
+    }
+    int64_t acc = 0;
+    for (; i < sv.size(); ++i) {
+        if (sv[i] < '0' || sv[i] > '9') {
+            return false;
+        }
+        const int digit = sv[i] - '0';
+        if (acc > (INT64_MAX - digit) / 10) {
+            return false;
+        }
+        acc = acc * 10 + digit;
+    }
+    out = neg ? -acc : acc;
+    return true;
+}
+
+bool parseAngleStrict(std::string_view sv) {
+    sv = SafeAttributes::trimAscii(sv);
+    if (sv.empty()) {
+        return false;
+    }
+    if (sv.ends_with("deg")) sv.remove_suffix(3);
+    else if (sv.ends_with("rad")) sv.remove_suffix(3);
+    else if (sv.ends_with("grad")) sv.remove_suffix(4);
+    else if (sv.ends_with("turn")) sv.remove_suffix(4);
+    else return false;
+    float v = 0.0f;
+    return parseFloatStrict(sv, v);
+}
+
+bool parseBoolStrict(std::string_view sv, bool& out) noexcept {
+    sv = SafeAttributes::trimAscii(sv);
+    if (SafeAttributes::equalsIgnoreCaseAscii(sv, "true") || sv == "1"
+        || SafeAttributes::equalsIgnoreCaseAscii(sv, "yes")) {
         out = true;
         return true;
     }
-    if (lower == "false" || lower == "0" || lower == "no") {
+    if (SafeAttributes::equalsIgnoreCaseAscii(sv, "false") || sv == "0"
+        || SafeAttributes::equalsIgnoreCaseAscii(sv, "no")) {
         out = false;
         return true;
     }
     return false;
+}
+
+bool isAttrExpression(std::string_view sv) noexcept {
+    sv = SafeAttributes::trimAscii(sv);
+    return sv.size() >= 6 && sv.starts_with("attr(") && sv.back() == ')';
 }
 
 RgbaColor hslToRgba(float hDeg, float sPct, float lPct, float a) {
@@ -125,8 +195,22 @@ std::vector<std::string_view> splitCommaTopLevel(std::string_view sv) {
     return out;
 }
 
-const std::unordered_map<std::string, ModifierContextKind>& builtInModifierTable() {
-    static const std::unordered_map<std::string, ModifierContextKind> kTable = {
+std::string stripQuotes(std::string_view sv) {
+    sv = SafeAttributes::trimAscii(sv);
+    if (sv.size() >= 2 && ((sv.front() == '"' && sv.back() == '"') || (sv.front() == '\'' && sv.back() == '\''))) {
+        return std::string(sv.substr(1, sv.size() - 2));
+    }
+    return std::string(sv);
+}
+
+using ModifierTable = std::unordered_map<
+    std::string,
+    ModifierContextKind,
+    bridge::TransparentStringHash,
+    std::equal_to<>>;
+
+const ModifierTable& builtInModifierTable() {
+    static const ModifierTable kTable = {
         // Generic layout & sizing
         {"padding", ModifierContextKind::Generic},
         {"framePadding", ModifierContextKind::Generic},
@@ -232,13 +316,13 @@ ImGuiModifierParser::ImGuiModifierParser() = default;
 
 ModifierContextKind ImGuiModifierParser::builtInContextKind(std::string_view modName) noexcept {
     const auto& tbl = builtInModifierTable();
-    const auto it = tbl.find(std::string(modName));
+    const auto it = tbl.find(modName);
     return it != tbl.end() ? it->second : ModifierContextKind::Generic;
 }
 
 bool ImGuiModifierParser::isBuiltInModifier(std::string_view modName) noexcept {
     const auto& tbl = builtInModifierTable();
-    return tbl.find(std::string(modName)) != tbl.end();
+    return tbl.find(modName) != tbl.end();
 }
 
 std::vector<std::string> ImGuiModifierParser::allBuiltInModifierNames() {
@@ -324,7 +408,7 @@ std::optional<RgbaColor> ImGuiModifierParser::parseColor(std::string_view raw) {
     }
 
     const std::string lower = SafeAttributes::toLowerAscii(raw);
-    if (lower.rfind("rgb(", 0) == 0 && lower.back() == ')') {
+    if (lower.starts_with("rgb(") && lower.back() == ')') {
         const auto parts = splitCommaTopLevel(raw.substr(4, raw.size() - 5));
         if (parts.size() != 3) {
             return std::nullopt;
@@ -340,7 +424,7 @@ std::optional<RgbaColor> ImGuiModifierParser::parseColor(std::string_view raw) {
             1.0f,
         };
     }
-    if (lower.rfind("rgba(", 0) == 0 && lower.back() == ')') {
+    if (lower.starts_with("rgba(") && lower.back() == ')') {
         const auto parts = splitCommaTopLevel(raw.substr(5, raw.size() - 6));
         if (parts.size() != 4) {
             return std::nullopt;
@@ -357,8 +441,8 @@ std::optional<RgbaColor> ImGuiModifierParser::parseColor(std::string_view raw) {
             std::clamp(a, 0.0f, 1.0f),
         };
     }
-    if ((lower.rfind("hsl(", 0) == 0 || lower.rfind("hsla(", 0) == 0) && lower.back() == ')') {
-        const bool hasAlpha = lower.rfind("hsla(", 0) == 0;
+    if ((lower.starts_with("hsl(") || lower.starts_with("hsla(")) && lower.back() == ')') {
+        const bool hasAlpha = lower.starts_with("hsla(");
         const size_t open = hasAlpha ? 5 : 4;
         const auto parts = splitCommaTopLevel(raw.substr(open, raw.size() - open - 1));
         if ((!hasAlpha && parts.size() != 3) || (hasAlpha && parts.size() != 4)) {
@@ -382,7 +466,7 @@ std::optional<RgbaColor> ImGuiModifierParser::parseColor(std::string_view raw) {
         }
         return hslToRgba(h, s, l, a);
     }
-    if (lower.rfind("imvec4(", 0) == 0 && lower.back() == ')') {
+    if (lower.starts_with("imvec4(") && lower.back() == ')') {
         const auto parts = splitCommaTopLevel(raw.substr(7, raw.size() - 8));
         if (parts.size() != 4) {
             return std::nullopt;
@@ -400,8 +484,12 @@ std::optional<RgbaColor> ImGuiModifierParser::parseColor(std::string_view raw) {
         };
     }
 
-    // Named ImGui & semantic Fyre colors
-    static const std::unordered_map<std::string, RgbaColor> kNamed = {
+    using NamedColorMap = std::unordered_map<
+        std::string,
+        RgbaColor,
+        bridge::TransparentStringHash,
+        std::equal_to<>>;
+    static const NamedColorMap kNamed = {
         {"white", {1.0f, 1.0f, 1.0f, 1.0f}},
         {"black", {0.0f, 0.0f, 0.0f, 1.0f}},
         {"transparent", {0.0f, 0.0f, 0.0f, 0.0f}},
@@ -470,7 +558,6 @@ ParseChainResult ImGuiModifierParser::parseUncached(
     const size_t n = input.size();
 
     while (pos < n) {
-        // Skip whitespace, semicolons, dots
         while (pos < n && (input[pos] == ' ' || input[pos] == '\t' || input[pos] == '\r'
                            || input[pos] == '\n' || input[pos] == ';' || input[pos] == '.')) {
             ++pos;
@@ -486,7 +573,6 @@ ParseChainResult ImGuiModifierParser::parseUncached(
 
         if (!isIdentStart(input[pos])) {
             emitBudget("Unexpected token while parsing modifier name", issues);
-            // Advance to next separator to recover cleanly
             while (pos < n && input[pos] != ';' && input[pos] != '\n') {
                 ++pos;
             }
@@ -515,7 +601,6 @@ ParseChainResult ImGuiModifierParser::parseUncached(
         ModifierCall call;
         call.name = std::string(name);
 
-        // Skip horizontal spaces before optional '('
         while (pos < n && (input[pos] == ' ' || input[pos] == '\t')) {
             ++pos;
         }
@@ -526,7 +611,7 @@ ParseChainResult ImGuiModifierParser::parseUncached(
         }
 
         if (pos < n && input[pos] == '(') {
-            ++pos; // consume '('
+            ++pos;
             const size_t argStart = pos;
             int depth = 1;
             char quote = 0;
@@ -578,7 +663,7 @@ ParseChainResult ImGuiModifierParser::parseUncached(
             }
 
             const std::string_view argListRaw = SafeAttributes::trimAscii(input.substr(argStart, pos - argStart));
-            ++pos; // consume ')'
+            ++pos;
 
             if (!argListRaw.empty()) {
                 const auto rawArgs = splitCommaTopLevel(argListRaw);
@@ -594,7 +679,6 @@ ParseChainResult ImGuiModifierParser::parseUncached(
                     }
 
                     ModifierArg arg;
-                    // Check for named label: `label: expr` (only if not quoted and ':' precedes '(')
                     if (isIdentStart(rawArg.front())) {
                         size_t k = 0;
                         while (k < rawArg.size() && isIdentChar(rawArg[k])) {
@@ -632,10 +716,15 @@ ParseChainResult ImGuiModifierParser::parseUncached(
                         }
                         arg.raw = std::move(unescaped);
                     } else {
+                        // Strictly reject legacy '$' two-way binding syntax (SPEC.md §1.2 & §7.4)!
                         if (!rawArg.empty() && rawArg.front() == '$') {
-                            arg.isBinding = true;
-                            arg.raw = std::string(rawArg.substr(1));
-                        } else if (!rawArg.empty() && rawArg.front() == ':') {
+                            emitBudget(
+                                "Forbidden '$' two-way binding syntax in modifier '" + call.name
+                                    + "'; use one-way attr(...) + upward CustomEvent",
+                                issues);
+                            return result;
+                        }
+                        if (!rawArg.empty() && rawArg.front() == ':') {
                             arg.isSlot = true;
                             arg.raw = std::string(rawArg.substr(1));
                         } else {
@@ -649,7 +738,6 @@ ParseChainResult ImGuiModifierParser::parseUncached(
 
         result.calls.push_back(std::move(call));
 
-        // Skip trailing whitespace; disallow trailing closure immediately after ')'
         while (pos < n && (input[pos] == ' ' || input[pos] == '\t')) {
             ++pos;
         }
@@ -712,7 +800,7 @@ std::string ImGuiModifierParser::expandDynamicAttr(
     std::string_view rawExpr,
     const AttributeMap& nodeAttributes) {
     const std::string_view trimmed = SafeAttributes::trimAscii(rawExpr);
-    if (trimmed.rfind("attr(", 0) != 0 || trimmed.back() != ')') {
+    if (!isAttrExpression(trimmed)) {
         return std::string(rawExpr);
     }
     const std::string_view inner = SafeAttributes::trimAscii(trimmed.substr(5, trimmed.size() - 6));
@@ -720,17 +808,84 @@ std::string ImGuiModifierParser::expandDynamicAttr(
     if (parts.empty()) {
         return {};
     }
-    std::string_view attrSpec = parts[0];
-    // Strip optional CSS type annotation e.g. `data-accent color` or `data-pad type(<number>)`
-    const size_t space = attrSpec.find(' ');
-    const std::string attrName(space == std::string_view::npos ? attrSpec : attrSpec.substr(0, space));
-    if (const auto it = nodeAttributes.find(attrName); it != nodeAttributes.end() && !it->second.empty()) {
+
+    const std::string_view attrSpec = SafeAttributes::trimAscii(parts[0]);
+    const std::string fallback = (parts.size() >= 2) ? stripQuotes(parts[1]) : std::string{};
+
+    // Parse `attrName [type(<type>) | <typeKeyword>]`
+    const size_t space = attrSpec.find_first_of(" \t");
+    const std::string_view attrName = (space == std::string_view::npos) ? attrSpec : attrSpec.substr(0, space);
+    std::string_view typeSpec = (space == std::string_view::npos)
+        ? std::string_view{}
+        : SafeAttributes::trimAscii(attrSpec.substr(space + 1u));
+
+    // Unwrap CSS Values 5 `type(<...>)`
+    if (typeSpec.size() >= 6 && SafeAttributes::equalsIgnoreCaseAscii(typeSpec.substr(0, 5), "type(")
+        && typeSpec.back() == ')') {
+        typeSpec = SafeAttributes::trimAscii(typeSpec.substr(5, typeSpec.size() - 6));
+    }
+    // Strip optional angle brackets around `<type>`
+    if (typeSpec.size() >= 2 && typeSpec.front() == '<' && typeSpec.back() == '>') {
+        typeSpec = SafeAttributes::trimAscii(typeSpec.substr(1, typeSpec.size() - 2));
+    }
+
+    const auto it = nodeAttributes.find(attrName);
+    if (it == nodeAttributes.end()) {
+        return fallback;
+    }
+    const std::string_view val = SafeAttributes::trimAscii(it->second);
+    if (val.empty() && !SafeAttributes::equalsIgnoreCaseAscii(typeSpec, "string")
+        && !SafeAttributes::equalsIgnoreCaseAscii(typeSpec, "boolean")
+        && typeSpec != "*") {
+        return fallback;
+    }
+
+    // Validate against all 10 canonical CSS Values 5 attr() types (SPEC.md §7.4 & vss_conformance.json)
+    if (typeSpec.empty() || SafeAttributes::equalsIgnoreCaseAscii(typeSpec, "string") || typeSpec == "*") {
         return it->second;
     }
-    if (parts.size() >= 2) {
-        return std::string(parts[1]);
+    if (SafeAttributes::equalsIgnoreCaseAscii(typeSpec, "number")) {
+        float f = 0.0f;
+        return parseFloatStrict(val, f) ? std::string(val) : fallback;
     }
-    return {};
+    if (SafeAttributes::equalsIgnoreCaseAscii(typeSpec, "integer")) {
+        int64_t iv = 0;
+        return parseIntegerStrict(val, iv) ? std::string(val) : fallback;
+    }
+    if (SafeAttributes::equalsIgnoreCaseAscii(typeSpec, "length")) {
+        return parseLength(val).has_value() ? std::string(val) : fallback;
+    }
+    if (SafeAttributes::equalsIgnoreCaseAscii(typeSpec, "angle")) {
+        return parseAngleStrict(val) ? std::string(val) : fallback;
+    }
+    if (SafeAttributes::equalsIgnoreCaseAscii(typeSpec, "color")) {
+        return parseColor(val).has_value() ? std::string(val) : fallback;
+    }
+    if (SafeAttributes::equalsIgnoreCaseAscii(typeSpec, "url")) {
+        const auto safe = bridge::sanitizeUrl(val, bridge::UrlContext::Link);
+        return safe.has_value() ? *safe : fallback;
+    }
+    if (SafeAttributes::equalsIgnoreCaseAscii(typeSpec, "boolean")) {
+        bool b = false;
+        if (val.empty()) {
+            return "true"; // HTML/VML presence attribute
+        }
+        return parseBoolStrict(val, b) ? (b ? "true" : "false") : fallback;
+    }
+    if (SafeAttributes::equalsIgnoreCaseAscii(typeSpec, "ident")) {
+        if (val.empty() || !isIdentStart(val.front())) {
+            return fallback;
+        }
+        for (char c : val) {
+            if (!isIdentChar(c)) {
+                return fallback;
+            }
+        }
+        return std::string(val);
+    }
+
+    // Unknown type token -> fallback safely
+    return fallback;
 }
 
 bool ImGuiModifierParser::applyBuiltInModifier(
@@ -743,6 +898,9 @@ bool ImGuiModifierParser::applyBuiltInModifier(
     auto requireColor = [&](std::optional<RgbaColor>& dst) -> bool {
         if (args.size() != 1) {
             return false;
+        }
+        if (validateOnly && isAttrExpression(args[0].raw)) {
+            return true;
         }
         const auto c = parseColor(args[0].raw);
         if (!c.has_value()) {
@@ -758,6 +916,9 @@ bool ImGuiModifierParser::applyBuiltInModifier(
         if (args.size() != 1) {
             return false;
         }
+        if (validateOnly && isAttrExpression(args[0].raw)) {
+            return true;
+        }
         const auto len = parseLength(args[0].raw);
         if (!len.has_value() || *len < 0.0f) {
             return false;
@@ -770,6 +931,9 @@ bool ImGuiModifierParser::applyBuiltInModifier(
 
     auto requireVec2 = [&](std::optional<Vec2>& dst) -> bool {
         if (args.size() == 1) {
+            if (validateOnly && isAttrExpression(args[0].raw)) {
+                return true;
+            }
             const auto v = parseLength(args[0].raw);
             if (!v.has_value() || *v < 0.0f) {
                 return false;
@@ -780,6 +944,9 @@ bool ImGuiModifierParser::applyBuiltInModifier(
             return true;
         }
         if (args.size() == 2) {
+            if (validateOnly && (isAttrExpression(args[0].raw) || isAttrExpression(args[1].raw))) {
+                return true;
+            }
             const auto x = parseLength(args[0].raw);
             const auto y = parseLength(args[1].raw);
             if (!x.has_value() || !y.has_value() || *x < 0.0f || *y < 0.0f) {
@@ -802,6 +969,7 @@ bool ImGuiModifierParser::applyBuiltInModifier(
             return true;
         }
         if (args.size() == 1) {
+            if (validateOnly && isAttrExpression(args[0].raw)) return true;
             const auto v = parseLength(args[0].raw);
             if (!v.has_value() || *v < 0.0f) return false;
             if (!validateOnly) {
@@ -810,6 +978,7 @@ bool ImGuiModifierParser::applyBuiltInModifier(
             return true;
         }
         if (args.size() == 2) {
+            if (validateOnly && (isAttrExpression(args[0].raw) || isAttrExpression(args[1].raw))) return true;
             const auto v = parseLength(args[0].raw);
             const auto h = parseLength(args[1].raw);
             if (!v.has_value() || !h.has_value() || *v < 0.0f || *h < 0.0f) return false;
@@ -852,6 +1021,13 @@ bool ImGuiModifierParser::applyBuiltInModifier(
         for (const auto& a : args) {
             if (!a.label.empty()) {
                 matchedNamed = true;
+                if (validateOnly && isAttrExpression(a.raw)) {
+                    if (a.label == "width" || a.label == "height" || a.label == "minWidth"
+                        || a.label == "minHeight" || a.label == "maxWidth" || a.label == "maxHeight") {
+                        continue;
+                    }
+                    return false;
+                }
                 const auto v = parseLength(a.raw);
                 if (!v.has_value() || *v < 0.0f) return false;
                 if (!validateOnly) {
@@ -867,6 +1043,7 @@ bool ImGuiModifierParser::applyBuiltInModifier(
         }
         if (matchedNamed) return true;
         if (args.size() == 2) {
+            if (validateOnly && (isAttrExpression(args[0].raw) || isAttrExpression(args[1].raw))) return true;
             const auto w = parseLength(args[0].raw);
             const auto h = parseLength(args[1].raw);
             if (!w || !h || *w < 0.0f || *h < 0.0f) return false;
@@ -936,19 +1113,21 @@ bool ImGuiModifierParser::applyBuiltInModifier(
     if (name == "tabRounding") return requireNonNegLength(style.tabRounding);
     if (name == "alpha" || name == "opacity") {
         if (args.size() != 1) return false;
+        if (validateOnly && isAttrExpression(args[0].raw)) return true;
         float v = 1.0f;
         if (!parseFloatStrict(args[0].raw, v) || v < 0.0f || v > 1.0f) return false;
         if (!validateOnly) style.alpha = v;
         return true;
     }
 
-    // Behavior & interaction
+    // Behavior & interaction (strictly unidirectional!)
     if (name == "disabled") {
         if (args.empty()) {
             if (!validateOnly) style.disabled = true;
             return true;
         }
         if (args.size() == 1) {
+            if (validateOnly && isAttrExpression(args[0].raw)) return true;
             bool b = false;
             if (!parseBoolStrict(args[0].raw, b)) return false;
             if (!validateOnly) style.disabled = b;
@@ -962,6 +1141,7 @@ bool ImGuiModifierParser::applyBuiltInModifier(
             return true;
         }
         if (args.size() == 1) {
+            if (validateOnly && isAttrExpression(args[0].raw)) return true;
             bool b = false;
             if (!parseBoolStrict(args[0].raw, b)) return false;
             if (!validateOnly) style.hidden = b;
@@ -985,27 +1165,39 @@ bool ImGuiModifierParser::applyBuiltInModifier(
         return true;
     }
     if (name == "sheet" || name == "fullScreenCover") {
-        std::string binding;
+        bool hasPresented = false;
+        bool presentedVal = false;
         std::string slot;
         for (const auto& a : args) {
-            if (a.isBinding || a.label == "isPresented") binding = a.raw;
-            else if (a.isSlot || a.label == "content") slot = a.raw;
+            if (a.label == "isPresented" || (!a.isSlot && a.label.empty() && !hasPresented)) {
+                if (validateOnly && isAttrExpression(a.raw)) {
+                    hasPresented = true;
+                } else {
+                    if (!parseBoolStrict(a.raw, presentedVal)) {
+                        return false;
+                    }
+                    hasPresented = true;
+                }
+            } else if (a.isSlot || a.label == "content") {
+                slot = a.raw;
+            }
         }
-        if (binding.empty()) return false;
+        if (!hasPresented) return false;
         if (!validateOnly) {
             if (name == "sheet") {
-                style.sheetBindingAttr = binding;
+                style.sheetPresented = presentedVal;
                 if (!slot.empty()) style.sheetSlotName = slot;
             } else {
-                style.coverBindingAttr = binding;
+                style.coverPresented = presentedVal;
                 if (!slot.empty()) style.coverSlotName = slot;
             }
         }
         return true;
     }
     if (name == "searchable") {
-        if (args.size() != 1 || (!args[0].isBinding && args[0].label != "text")) return false;
-        if (!validateOnly) style.searchBindingAttr = args[0].raw;
+        if (args.size() != 1) return false;
+        if (!args[0].label.empty() && args[0].label != "text") return false;
+        if (!validateOnly) style.searchText = args[0].raw;
         return true;
     }
     if (name == "id") {
@@ -1017,6 +1209,7 @@ bool ImGuiModifierParser::applyBuiltInModifier(
     // Text-specific (VSS §11)
     if (name == "fontSize") {
         if (args.size() != 1) return false;
+        if (validateOnly && isAttrExpression(args[0].raw)) return true;
         const auto sz = parseLength(args[0].raw);
         if (!sz.has_value() || *sz <= 0.0f || *sz > 256.0f) return false;
         if (!validateOnly) style.fontSize = *sz;
@@ -1029,6 +1222,7 @@ bool ImGuiModifierParser::applyBuiltInModifier(
     }
     if (name == "fontWeight") {
         if (args.size() != 1) return false;
+        if (validateOnly && isAttrExpression(args[0].raw)) return true;
         const std::string w = SafeAttributes::toLowerAscii(args[0].raw);
         int weight = 400;
         if (w == "bold" || w == ".bold") weight = 700;
@@ -1049,28 +1243,28 @@ bool ImGuiModifierParser::applyBuiltInModifier(
     }
     if (name == "bold") {
         bool b = true;
-        if (args.size() == 1 && !parseBoolStrict(args[0].raw, b)) return false;
+        if (args.size() == 1 && !(validateOnly && isAttrExpression(args[0].raw)) && !parseBoolStrict(args[0].raw, b)) return false;
         if (args.size() > 1) return false;
         if (!validateOnly) style.bold = b;
         return true;
     }
     if (name == "italic") {
         bool b = true;
-        if (args.size() == 1 && !parseBoolStrict(args[0].raw, b)) return false;
+        if (args.size() == 1 && !(validateOnly && isAttrExpression(args[0].raw)) && !parseBoolStrict(args[0].raw, b)) return false;
         if (args.size() > 1) return false;
         if (!validateOnly) style.italic = b;
         return true;
     }
     if (name == "underline") {
         bool b = true;
-        if (args.size() == 1 && !parseBoolStrict(args[0].raw, b)) return false;
+        if (args.size() == 1 && !(validateOnly && isAttrExpression(args[0].raw)) && !parseBoolStrict(args[0].raw, b)) return false;
         if (args.size() > 1) return false;
         if (!validateOnly) style.underline = b;
         return true;
     }
     if (name == "strikethrough") {
         bool b = true;
-        if (args.size() == 1 && !parseBoolStrict(args[0].raw, b)) return false;
+        if (args.size() == 1 && !(validateOnly && isAttrExpression(args[0].raw)) && !parseBoolStrict(args[0].raw, b)) return false;
         if (args.size() > 1) return false;
         if (!validateOnly) style.strikethrough = b;
         return true;
@@ -1082,13 +1276,14 @@ bool ImGuiModifierParser::applyBuiltInModifier(
     }
     if (name == "wrapText") {
         bool b = true;
-        if (args.size() == 1 && !parseBoolStrict(args[0].raw, b)) return false;
+        if (args.size() == 1 && !(validateOnly && isAttrExpression(args[0].raw)) && !parseBoolStrict(args[0].raw, b)) return false;
         if (args.size() > 1) return false;
         if (!validateOnly) style.wrapText = b;
         return true;
     }
     if (name == "lineLimit") {
         if (args.size() != 1) return false;
+        if (validateOnly && isAttrExpression(args[0].raw)) return true;
         float v = 0.0f;
         if (!parseFloatStrict(args[0].raw, v) || v < 1.0f) return false;
         if (!validateOnly) style.lineLimit = static_cast<int>(std::lround(v));
@@ -1105,6 +1300,7 @@ bool ImGuiModifierParser::applyBuiltInModifier(
     if (name == "imageBorder") return requireColor(style.imageBorder);
     if (name == "imageScale") {
         if (args.size() != 1) return false;
+        if (validateOnly && isAttrExpression(args[0].raw)) return true;
         float v = 0.0f;
         if (!parseFloatStrict(args[0].raw, v) || v <= 0.0f) return false;
         if (!validateOnly) style.imageScale = v;
@@ -1117,6 +1313,7 @@ bool ImGuiModifierParser::applyBuiltInModifier(
     }
     if (name == "aspectRatio") {
         if (args.empty() || args.size() > 2) return false;
+        if (validateOnly && isAttrExpression(args[0].raw)) return true;
         float v = 1.0f;
         if (!parseFloatStrict(args[0].raw, v) || v <= 0.0f) return false;
         if (!validateOnly) style.aspectRatio = v;
@@ -1130,6 +1327,7 @@ bool ImGuiModifierParser::applyBuiltInModifier(
             return requireColor(style.shapeStroke);
         }
         if (args.size() == 2) {
+            if (validateOnly && (isAttrExpression(args[0].raw) || isAttrExpression(args[1].raw))) return true;
             const auto c = parseColor(args[0].raw);
             const auto w = parseLength(args[1].raw);
             if (!c || !w || *w < 0.0f) return false;
@@ -1183,7 +1381,7 @@ ResolvedImGuiStyle ImGuiModifierParser::resolveStatements(
             continue;
         }
 
-        // Expand any dynamic attr(...) arguments from SAME node's attributes only (SPEC.md §7.4)
+        // Expand any one-way dynamic attr(...) arguments from SAME node's attributes only (SPEC.md §7.4)
         if (parsed.containsDynamicAttr) {
             for (auto& call : parsed.calls) {
                 for (auto& arg : call.args) {
@@ -1194,7 +1392,6 @@ ResolvedImGuiStyle ImGuiModifierParser::resolveStatements(
             }
         }
 
-        // Determine whether this statement is purely context-specific for VSS §11 cross-statement partitioning
         bool allContext = true;
         for (const auto& call : parsed.calls) {
             if (lookupContextKind(call.name) == ModifierContextKind::Generic) {
@@ -1231,7 +1428,6 @@ ResolvedImGuiStyle ImGuiModifierParser::resolveStatements(
 
             const ModifierContextKind modCtx = lookupContextKind(call.name);
 
-            // VSS §11 check 1: Incompatible element type
             if (modCtx != ModifierContextKind::Generic && modCtx != elemCtx) {
                 if (diag != nullptr) {
                     diag->emit(
@@ -1245,7 +1441,6 @@ ResolvedImGuiStyle ImGuiModifierParser::resolveStatements(
                 continue;
             }
 
-            // VSS §11 check 2: Intra-statement ordering barrier (context-specific after generic)
             if (modCtx != ModifierContextKind::Generic && sawGenericInStatement) {
                 if (diag != nullptr) {
                     diag->emit(
@@ -1262,7 +1457,6 @@ ResolvedImGuiStyle ImGuiModifierParser::resolveStatements(
                 sawGenericInStatement = true;
             }
 
-            // Execute custom modifiers in LIFO order first (SPEC.md §7.2), falling back if rejected
             bool applied = false;
             if (hasCustom) {
                 const auto& stack = customModifiers->at(call.name);
@@ -1287,7 +1481,6 @@ ResolvedImGuiStyle ImGuiModifierParser::resolveStatements(
         }
     };
 
-    // VSS §11: Partition strictly context-specific statements ahead of generic statements
     for (const auto& ps : contextBucket) {
         executeStatement(ps);
     }

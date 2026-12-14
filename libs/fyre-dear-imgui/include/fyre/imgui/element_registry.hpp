@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fyre/bridge/engine_host.hpp"
+#include "fyre/bridge/node_store.hpp"
 #include "fyre/bridge/types.hpp"
 #include "fyre/imgui/capabilities.hpp"
 #include "fyre/imgui/diagnostics.hpp"
@@ -20,7 +21,7 @@
 
 namespace fyre::imgui {
 
-struct FyreNode;
+using FyreNode = bridge::FyreNode;
 struct RenderContext;
 
 using CustomViewBuilder = std::function<void(const FyreNode& node, RenderContext& ctx)>;
@@ -41,7 +42,7 @@ class FyreElementRegistry {
 public:
     explicit FyreElementRegistry(FyreDiagnostics* diagnostics = nullptr);
 
-    // Exact 8 lowercase reserved VML Core envelope tags (SPEC.md §3.2)
+    // Exact 9 lowercase reserved VML Core envelope tags (SPEC.md §3.2)
     [[nodiscard]] static bool isReservedEnvelopeTag(std::string_view tagName) noexcept;
     [[nodiscard]] static bool isValidDialectTagName(std::string_view tagName) noexcept;
 

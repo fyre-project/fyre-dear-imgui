@@ -144,7 +144,7 @@ void test16RouteZeroDiagnosticSweep() {
     stepShowcaseFrame();
     FYRE_CHECK(controller.currentRoute() == "/vss");
     controller.inspector().setActiveTab(SourceInspector::Tab::Vml);
-    FYRE_CHECK(controller.inspector().currentTabSource().find("VSS 1.0 Cascade") != std::string::npos);
+    FYRE_CHECK(controller.inspector().currentTabSource().find("VSS 1.1 Cascade") != std::string::npos);
 
     // Verify /forms live EditControl summary updates on typing into InputText & MultiDatePicker!
     controller.navigateToRoute("/forms");
@@ -231,7 +231,11 @@ void test16RouteZeroDiagnosticSweep() {
     FYRE_CHECK(netBadge != nullptr && netBadge->attribute("text") == std::optional<std::string_view>("Network: Offline"));
 
     controller.engine().imageLoader().clearCache();
+    controller.engine().imageLoader().flushPendingTextureDestroys();
+    controller.setTextureUploader({});
+    controller.setTextureDestroyer({});
     controller.engine().fontRegistry().resetUiFonts();
+    controller.shutdown();
     ImGui::DestroyContext(ctx);
 }
 

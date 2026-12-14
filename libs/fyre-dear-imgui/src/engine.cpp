@@ -53,13 +53,19 @@ FyreTabSession::FyreTabSession(
     , m_geometry(std::move(geometry)) {}
 
 void FyreTabSession::navigate(std::string_view url) {
-    m_lifecycleCoverDismissed = false;
-    m_currentUrl = std::string(url);
+    {
+        std::lock_guard lock(m_sessionMutex);
+        m_lifecycleCoverDismissed = false;
+        m_currentUrl = std::string(url);
+    }
     m_engine.host().navigate(m_tabId, url);
 }
 
 void FyreTabSession::reload() {
-    m_lifecycleCoverDismissed = false;
+    {
+        std::lock_guard lock(m_sessionMutex);
+        m_lifecycleCoverDismissed = false;
+    }
     m_engine.host().reload(m_tabId);
 }
 
@@ -80,32 +86,53 @@ void FyreTabSession::goHistory(int64_t delta) {
 }
 
 void FyreTabSession::popToRoot() {
-    const int64_t delta = m_navigation.popToRootDelta();
+    int64_t delta = 0;
+    {
+        std::lock_guard lock(m_sessionMutex);
+        delta = m_navigation.popToRootDelta();
+    }
     if (delta < 0) {
         goHistory(delta);
     }
 }
 
 void FyreTabSession::retryLastNavigation() {
-    m_navigation.dismissErrorBanner();
-    m_lifecycleCoverDismissed = false;
-    if (!m_lastFailedUrl.empty()) {
-        m_engine.host().navigate(m_tabId, m_lastFailedUrl);
-    } else if (!m_currentUrl.empty()) {
+    std::string targetUrl;
+    bool shouldReload = false;
+    {
+        std::lock_guard lock(m_sessionMutex);
+        m_navigation.dismissErrorBanner();
+        m_lifecycleCoverDismissed = false;
+        if (!m_lastFailedUrl.empty()) {
+            targetUrl = m_lastFailedUrl;
+        } else if (!m_currentUrl.empty()) {
+            shouldReload = true;
+        }
+    }
+    if (!targetUrl.empty()) {
+        m_engine.host().navigate(m_tabId, targetUrl);
+    } else if (shouldReload) {
         m_engine.host().reload(m_tabId);
     }
 }
 
 void FyreTabSession::dismissSheet() {
+    std::lock_guard lock(m_sessionMutex);
     (void)m_navigation.dismissActiveSheet();
 }
 
 void FyreTabSession::dismissFullScreenCover() {
+    std::lock_guard lock(m_sessionMutex);
     (void)m_navigation.dismissActiveFullScreenCover();
 }
 
 void FyreTabSession::respondDialog(uint64_t requestId, const bridge::DialogResponse& response) {
-    if (m_dialogs.resolve(requestId)) {
+    bool resolved = false;
+    {
+        std::lock_guard lock(m_sessionMutex);
+        resolved = m_dialogs.resolve(requestId);
+    }
+    if (resolved) {
         m_engine.host().respondDialog(requestId, response);
     }
 }
@@ -117,16 +144,22 @@ void FyreTabSession::performLifecycleAction(std::string_view action) {
     } else if (lower == "reload") {
         reload();
     } else if (lower == "back") {
-        if (m_store.hasRenderedBody()) {
-            m_lifecycleCoverDismissed = true;
-            m_navigation.dismissErrorBanner();
-        } else {
+        bool hadBody = false;
+        {
+            std::lock_guard lock(m_sessionMutex);
+            hadBody = m_store.hasRenderedBody();
+            if (hadBody) {
+                m_lifecycleCoverDismissed = true;
+                m_navigation.dismissErrorBanner();
+            }
+        }
+        if (!hadBody) {
             goBack();
         }
     }
 }
 
-bool FyreTabSession::checkInteractiveAllowed(bridge::NodeId nodeId, bool isFrozenSnapshot) {
+bool FyreTabSession::checkInteractiveAllowedLocked(bridge::NodeId nodeId, bool isFrozenSnapshot) {
     if (isFrozenSnapshot) {
         m_engine.diagnostics().emit(
             DiagnosticSeverity::Warning,
@@ -161,8 +194,11 @@ bool FyreTabSession::checkInteractiveAllowed(bridge::NodeId nodeId, bool isFroze
 }
 
 bool FyreTabSession::dispatchActivate(bridge::NodeId nodeId, bool isFrozenSnapshot) {
-    if (!checkInteractiveAllowed(nodeId, isFrozenSnapshot)) {
-        return false;
+    {
+        std::lock_guard lock(m_sessionMutex);
+        if (!checkInteractiveAllowedLocked(nodeId, isFrozenSnapshot)) {
+            return false;
+        }
     }
     m_engine.host().dispatchInput(m_tabId, bridge::InputEvent::activate(nodeId));
     return true;
@@ -172,13 +208,17 @@ bool FyreTabSession::dispatchEditControl(
     bridge::NodeId nodeId,
     const bridge::ControlState& state,
     bool isFrozenSnapshot) {
-    if (!checkInteractiveAllowed(nodeId, isFrozenSnapshot)) {
-        return false;
+    uint64_t editRev = 0;
+    {
+        std::lock_guard lock(m_sessionMutex);
+        if (!checkInteractiveAllowedLocked(nodeId, isFrozenSnapshot)) {
+            return false;
+        }
+        // Strictly unidirectional: records monotonic local edit_revision & draft ControlState
+        // WITHOUT mutating any DOM attribute!
+        editRev = m_store.recordLocalControlEdit(nodeId, state);
     }
-    if (auto* node = m_store.findNodeMutable(nodeId)) {
-        node->controlState = state;
-    }
-    m_engine.host().dispatchInput(m_tabId, bridge::InputEvent::editControl(nodeId, state));
+    m_engine.host().dispatchInput(m_tabId, bridge::InputEvent::editControl(nodeId, state, editRev));
     return true;
 }
 
@@ -208,8 +248,13 @@ bool FyreTabSession::dispatchIme(
     bridge::ImePhase phase,
     std::string text,
     bool isFrozenSnapshot) {
-    if (!checkInteractiveAllowed(nodeId, isFrozenSnapshot)) {
-        return false;
+    {
+        std::lock_guard lock(m_sessionMutex);
+        if (!checkInteractiveAllowedLocked(nodeId, isFrozenSnapshot)) {
+            return false;
+        }
+        const bool active = (phase == bridge::ImePhase::Start || phase == bridge::ImePhase::Update);
+        m_store.setImeComposing(nodeId, active);
     }
     m_engine.host().dispatchInput(m_tabId, bridge::InputEvent::imeEvent(nodeId, phase, std::move(text)));
     return true;
@@ -219,7 +264,10 @@ bool FyreTabSession::dispatchFocus(std::optional<bridge::NodeId> nodeId, bool is
     if (isFrozenSnapshot) {
         return false;
     }
-    m_store.setLocalFocus(nodeId);
+    {
+        std::lock_guard lock(m_sessionMutex);
+        m_store.setLocalFocus(nodeId);
+    }
     m_engine.host().dispatchInput(m_tabId, bridge::InputEvent::focusEvent(nodeId));
     return true;
 }
@@ -237,8 +285,11 @@ bool FyreTabSession::dispatchCustomEvent(
     std::string name,
     std::optional<std::string> detailJson,
     bool isFrozenSnapshot) {
-    if (!checkInteractiveAllowed(nodeId, isFrozenSnapshot)) {
-        return false;
+    {
+        std::lock_guard lock(m_sessionMutex);
+        if (!checkInteractiveAllowedLocked(nodeId, isFrozenSnapshot)) {
+            return false;
+        }
     }
     if (detailJson.has_value() && !validateStrictJson(*detailJson)) {
         m_engine.diagnostics().emit(
@@ -255,41 +306,8 @@ bool FyreTabSession::dispatchCustomEvent(
     return true;
 }
 
-bool FyreTabSession::dispatchAttributeMutation(
-    bridge::NodeId nodeId,
-    std::string attrName,
-    std::optional<std::string> attrValue,
-    std::string eventName,
-    std::optional<std::string> detailJson,
-    bool isFrozenSnapshot) {
-    if (!checkInteractiveAllowed(nodeId, isFrozenSnapshot)) {
-        return false;
-    }
-    if (detailJson.has_value() && !validateStrictJson(*detailJson)) {
-        m_engine.diagnostics().emit(
-            DiagnosticSeverity::Warning,
-            DiagnosticCategory::Event,
-            diag_code::kEvtInvalidJson,
-            "Dropped AttributeMutation '" + attrName + "' with malformed JSON detail",
-            "node#" + std::to_string(nodeId));
-        return false;
-    }
-    // Optimistically update local node attribute to prevent UI flicker (SPEC.md §7.4)
-    if (attrValue.has_value()) {
-        m_store.setLocalAttribute(nodeId, attrName, *attrValue);
-    }
-    m_engine.host().dispatchInput(
-        m_tabId,
-        bridge::InputEvent::attributeMutation(
-            nodeId,
-            std::move(attrName),
-            std::move(attrValue),
-            std::move(eventName),
-            std::move(detailJson)));
-    return true;
-}
-
 void FyreTabSession::renderFrame(float deltaSeconds) {
+    std::lock_guard lock(m_sessionMutex);
     m_renderer.renderSession(*this, deltaSeconds);
 }
 
@@ -297,7 +315,7 @@ void FyreTabSession::setViewport(const bridge::ViewportMetrics& metrics) {
     m_engine.host().setViewport(m_tabId, metrics);
 }
 
-void FyreTabSession::setCssEnv(const bridge::CssEnv& env) {
+void FyreTabSession::setCssEnv(const bridge::CSSEnv& env) {
     m_engine.host().setCssEnv(m_tabId, env);
 }
 
@@ -306,6 +324,7 @@ void FyreTabSession::setVisibility(bool visible) {
 }
 
 FyreRestorableSessionState FyreTabSession::captureRestorableState() const {
+    std::lock_guard lock(m_sessionMutex);
     FyreRestorableSessionState state;
     state.url = m_currentUrl;
     if (const auto entry = m_navigation.currentEntry(); entry.has_value()) {
@@ -331,25 +350,36 @@ bool FyreTabSession::restoreFromState(const FyreRestorableSessionState& state) {
 }
 
 void FyreTabSession::handleRenderCommit(const bridge::RenderCommit& commit) {
-    bool needsResync = false;
-    const bool ok = m_store.applyCommit(
-        commit,
-        &m_engine.diagnostics(),
-        m_geometry.get(),
-        m_engine.preferences().reducedMotion,
-        needsResync);
-    if (!ok && needsResync) {
-        m_engine.host().requestResync(m_tabId);
-        return;
+    bool requestResyncNow = false;
+    {
+        std::lock_guard lock(m_sessionMutex);
+        const CommitApplyResult res = m_store.applyCommitEx(
+            commit,
+            &m_engine.diagnostics(),
+            m_geometry.get(),
+            m_engine.preferences().reducedMotion);
+
+        if (res.documentReset) {
+            m_renderer.prunePerDocumentState();
+        } else if (!res.removedNodes.empty()) {
+            m_renderer.pruneNodes(res.removedNodes);
+        }
+
+        if (res.status == CommitApplyStatus::Rejected && res.needsResync) {
+            requestResyncNow = true;
+        } else if (res.applied && m_store.hasRenderedBody()
+                   && (m_connectionState.tag == bridge::ConnectionStateTag::Launch
+                       || m_connectionState.tag == bridge::ConnectionStateTag::Connecting)) {
+            m_connectionState = bridge::ConnectionState::connected();
+        }
     }
-    if (ok && m_store.hasRenderedBody()
-        && (m_connectionState.tag == bridge::ConnectionStateTag::Launch
-            || m_connectionState.tag == bridge::ConnectionStateTag::Connecting)) {
-        m_connectionState = bridge::ConnectionState::connected();
+    if (requestResyncNow) {
+        m_engine.host().requestResync(m_tabId);
     }
 }
 
 void FyreTabSession::handleNavigationEvent(const bridge::NavigationEvent& event) {
+    std::lock_guard lock(m_sessionMutex);
     m_navigation.handleNavigationEvent(event, &m_store);
     if (event.presentationHint != bridge::PresentationHint::Sheet
         && event.presentationHint != bridge::PresentationHint::FullScreenCover) {
@@ -359,10 +389,12 @@ void FyreTabSession::handleNavigationEvent(const bridge::NavigationEvent& event)
 }
 
 void FyreTabSession::handleDialogRequest(const bridge::DialogRequest& request) {
+    std::lock_guard lock(m_sessionMutex);
     m_dialogs.enqueue(request);
 }
 
 void FyreTabSession::handleNavigationFailure(const bridge::NavigationFailure& failure) {
+    std::lock_guard lock(m_sessionMutex);
     m_lastFailedUrl = failure.url;
     m_navigation.recordNavigationFailure(failure, m_store.hasRenderedBody(), &m_engine.diagnostics());
     if (!m_store.hasRenderedBody()) {
@@ -371,6 +403,7 @@ void FyreTabSession::handleNavigationFailure(const bridge::NavigationFailure& fa
 }
 
 void FyreTabSession::handleConnectionState(const bridge::ConnectionState& state) {
+    std::lock_guard lock(m_sessionMutex);
     m_connectionState = state;
     if (state.tag == bridge::ConnectionStateTag::Connected) {
         m_lifecycleCoverDismissed = false;
@@ -381,15 +414,29 @@ void FyreTabSession::handleConnectionState(const bridge::ConnectionState& state)
 
 void FyreTabSession::handleFontFace(const bridge::FontFacePayload& fontFace) {
     const FontLoadOutcome outcome = m_engine.fontRegistry().loadFontFace(fontFace);
-    // Notify any matching <FontFace> DOM node with "load" / "error" CustomEvent (SPEC.md §10.1)
-    for (const auto& [nid, node] : m_store.nodes()) {
-        if (node.tagName == "FontFace") {
-            if (const auto fam = node.attribute("family"); fam.has_value() && *fam == fontFace.family) {
-                const char* evName = (outcome == FontLoadOutcome::Loaded) ? "load" : "error";
-                const std::string detail = std::string("{\"family\":") + escapeJsonString(fontFace.family) + "}";
-                (void)dispatchCustomEvent(nid, evName, detail, false);
+    const char* evName = (outcome == FontLoadOutcome::Loaded) ? "load" : "error";
+    const std::string detail = std::string("{\"family\":") + escapeJsonString(fontFace.family) + "}";
+
+    std::vector<bridge::NodeId> targets;
+    {
+        std::lock_guard lock(m_sessionMutex);
+        if (fontFace.nodeId != bridge::kInvalidNodeId) {
+            targets.push_back(fontFace.nodeId);
+        } else {
+            for (const auto& [nid, node] : m_store.nodes()) {
+                if (node.tagName == "FontFace") {
+                    if (const auto fam = node.attribute("family"); fam.has_value() && *fam == fontFace.family) {
+                        targets.push_back(nid);
+                    }
+                }
             }
         }
+    }
+
+    for (bridge::NodeId nid : targets) {
+        m_engine.host().dispatchInput(
+            m_tabId,
+            bridge::InputEvent::customEvent(nid, evName, detail));
     }
 }
 
@@ -409,7 +456,7 @@ FyreEngine::FyreEngine(std::shared_ptr<bridge::FyreEngineHost> host, FyreEngineC
     , m_shareCapability(std::make_shared<ImGuiShareCapability>())
     , m_profile(std::move(config.initialProfile))
     , m_preferences(config.initialPreferences) {
-    // Register ONLY Layer-2 built-in privacy-safe capabilities (desktop haptics skipped per §1.3;
+    // Register ONLY Layer-2 built-in privacy-safe capabilities (desktop haptics opt-in;
     // location/motion/notifications live exclusively in separate Layer-3 opt-in targets!)
     (void)m_registry.registerCapability(m_clipboardCapability);
     (void)m_registry.registerCapability(m_filePickerCapability);
@@ -487,8 +534,12 @@ void FyreEngine::shutdown() {
         m_host->setNativeFunctionHook({});
         m_host->shutdown();
     }
-    std::lock_guard lock(m_tabsMutex);
-    m_tabs.clear();
+    {
+        std::lock_guard lock(m_tabsMutex);
+        m_navigationObserver = nullptr;
+        m_tabs.clear();
+    }
+    m_imageLoader.clearCache();
     m_started = false;
 }
 
@@ -532,7 +583,6 @@ bridge::Status FyreEngine::createTab(std::string_view initialUrl, bridge::TabId&
             return st;
         }
     }
-    // Create tab without initialUrl first so FyreTabSession is registered before initial commits fire!
     bridge::TabId tid = bridge::kInvalidTabId;
     const bridge::Status st = m_host->createTab("", tid);
     if (st != bridge::Status::Ok) {
@@ -562,9 +612,9 @@ void FyreEngine::closeTab(bridge::TabId tabId) {
         }
     }
     if (removed) {
+        std::lock_guard slock(removed->sessionMutex());
         pendingToCancel = removed->dialogs().cancelAllForTab(tabId);
     }
-    // Auto-cancel pending dialogs so Crane JS thread never deadlocks (SPEC.md §9.2)
     if (m_host) {
         for (uint64_t reqId : pendingToCancel) {
             m_host->respondDialog(reqId, bridge::DialogResponse{false, std::nullopt});
@@ -615,11 +665,16 @@ std::vector<bridge::TabId> FyreEngine::openTabIds() const {
 
 void FyreEngine::setClientProfile(const bridge::ClientProfile& profile) {
     m_profile = profile;
-    // Sync color-scheme, contrast, reduced-motion into UserPreferences automatically (SPEC.md §2.3)
+    // Normalize color-scheme to concrete "light" or "dark" (never "system" on wire per SPEC.md §2.3)
     if (const auto cs = profile.param("color-scheme"); cs.has_value()) {
-        if (*cs == "light") m_preferences.colorScheme = bridge::ColorScheme::Light;
-        else if (*cs == "dark") m_preferences.colorScheme = bridge::ColorScheme::Dark;
-        else m_preferences.colorScheme = bridge::ColorScheme::System;
+        if (*cs == "light") {
+            m_preferences.colorScheme = bridge::ColorScheme::Light;
+        } else {
+            m_preferences.colorScheme = bridge::ColorScheme::Dark;
+            if (*cs != "dark") {
+                m_profile.setParam("color-scheme", "dark");
+            }
+        }
     }
     if (const auto rm = profile.param("reduced-motion"); rm.has_value()) {
         m_preferences.reducedMotion = (*rm == "true");
@@ -635,11 +690,10 @@ void FyreEngine::setClientProfile(const bridge::ClientProfile& profile) {
 
 void FyreEngine::setPreferences(const bridge::UserPreferences& prefs) {
     m_preferences = prefs;
+    // Always publish concrete resolved color-scheme ("light" or "dark", never "system") per SPEC.md §2.3
     m_profile.setParam(
         "color-scheme",
-        prefs.colorScheme == bridge::ColorScheme::Light
-            ? "light"
-            : (prefs.colorScheme == bridge::ColorScheme::Dark ? "dark" : "system"));
+        prefs.colorScheme == bridge::ColorScheme::Light ? "light" : "dark");
     m_profile.setParam("reduced-motion", prefs.reducedMotion ? "true" : "false");
     m_profile.setParam("contrast", prefs.highContrast ? "increased" : "standard");
     if (m_host) {
@@ -655,11 +709,15 @@ void FyreEngine::setNetworkReachability(const bridge::ReachabilityState& state) 
         m_host->setNetworkReachability(state);
     }
 
-    // PWA-aware autoReloadOnReconnect (SPEC.md §9.4): ONLY retry Disconnected/Error tabs, NEVER Connected!
     const auto tids = openTabIds();
     for (bridge::TabId tid : tids) {
         if (auto tab = tabSessionShared(tid)) {
-            if (m_reachability.shouldAutoReload(prev, state, tab->connectionState().tag)) {
+            bridge::ConnectionStateTag connTag = bridge::ConnectionStateTag::Launch;
+            {
+                std::lock_guard slock(tab->sessionMutex());
+                connTag = tab->connectionState().tag;
+            }
+            if (m_reachability.shouldAutoReload(prev, state, connTag)) {
                 tab->retryLastNavigation();
             }
         }
@@ -687,6 +745,7 @@ void FyreEngine::handleMemoryPressure(uint8_t level) {
     const auto tids = openTabIds();
     for (bridge::TabId tid : tids) {
         if (auto tab = tabSessionShared(tid)) {
+            std::lock_guard slock(tab->sessionMutex());
             tab->navigation().clearFrozenSnapshots();
             tab->store().shrinkIfNeeded();
         }
@@ -748,8 +807,63 @@ void FyreEngine::onConnectionStateChanged(bridge::TabId tabId, const bridge::Con
 }
 
 void FyreEngine::onFontFace(bridge::TabId tabId, const bridge::FontFacePayload& fontFace) {
-    if (auto tab = tabSessionShared(tabId)) {
-        tab->handleFontFace(fontFace);
+    if (tabId != bridge::kInvalidTabId) {
+        if (auto tab = tabSessionShared(tabId)) {
+            tab->handleFontFace(fontFace);
+        }
+        return;
+    }
+
+    // Global CRANE_EVENT_FONT_FACE (tabId == 0): load once into FyreFontRegistry, then notify matching tab(s).
+    const FontLoadOutcome outcome = m_fontRegistry.loadFontFace(fontFace);
+    const char* evName = (outcome == FontLoadOutcome::Loaded) ? "load" : "error";
+    const std::string detail = std::string("{\"family\":") + escapeJsonString(fontFace.family) + "}";
+
+    const auto tids = openTabIds();
+    if (fontFace.nodeId != bridge::kInvalidNodeId) {
+        // Prefer the tab whose store currently contains `fontFace.nodeId`; otherwise route to the first open tab.
+        std::shared_ptr<FyreTabSession> fallbackTab;
+        for (bridge::TabId tid : tids) {
+            auto tab = tabSessionShared(tid);
+            if (!tab) continue;
+            if (!fallbackTab) fallbackTab = tab;
+            bool ownsNode = false;
+            {
+                std::lock_guard slock(tab->sessionMutex());
+                ownsNode = (tab->store().findNode(fontFace.nodeId) != nullptr);
+            }
+            if (ownsNode) {
+                if (m_host) {
+                    m_host->dispatchInput(tid, bridge::InputEvent::customEvent(fontFace.nodeId, evName, detail));
+                }
+                return;
+            }
+        }
+        if (fallbackTab && m_host) {
+            m_host->dispatchInput(fallbackTab->tabId(), bridge::InputEvent::customEvent(fontFace.nodeId, evName, detail));
+        }
+        return;
+    }
+
+    for (bridge::TabId tid : tids) {
+        auto tab = tabSessionShared(tid);
+        if (!tab) continue;
+        std::vector<bridge::NodeId> targets;
+        {
+            std::lock_guard slock(tab->sessionMutex());
+            for (const auto& [nid, node] : tab->store().nodes()) {
+                if (node.tagName == "FontFace") {
+                    if (const auto fam = node.attribute("family"); fam.has_value() && *fam == fontFace.family) {
+                        targets.push_back(nid);
+                    }
+                }
+            }
+        }
+        for (bridge::NodeId nid : targets) {
+            if (m_host) {
+                m_host->dispatchInput(tid, bridge::InputEvent::customEvent(nid, evName, detail));
+            }
+        }
     }
 }
 

@@ -188,7 +188,7 @@ std::string vmlForCounterRoute(int count) {
     const std::string ver = bridge::craneMockVersion();
     std::ostringstream oss;
     oss << "    <VStack spacing=\"12\">\n"
-        << "      <Card class=\"vss-hero\" title=\"Fyre Native Client for Dear ImGui\" subtitle=\"Immediate-mode C++20 runtime backed by VML 2.0, VSS 1.0 &amp; crane-mock\">\n"
+        << "      <Card class=\"vss-hero\" title=\"Fyre Native Client for Dear ImGui\" subtitle=\"Immediate-mode C++20 runtime backed by VML 2.1, VSS 1.1 &amp; crane-mock v0.3.0\">\n"
         << "        <Flow spacing=\"8\">\n"
         << "          <Badge variant=\"accent\" text=\"dialect: dear-imgui\"/>\n"
         << "          <Badge variant=\"info\" text=\"crane-mock v" << xmlEscape(ver) << "\"/>\n"
@@ -208,7 +208,7 @@ std::string vmlForCounterRoute(int count) {
         << "        </Flow>\n"
         << "      </Card>\n"
         << "      <Grid columns=\"3\">\n"
-        << "        <Card title=\"Layer 1: fyre-bridge\">\n"
+        << "        <Card title=\"Layer 1: fyre-bridge-cpp\">\n"
         << "          <Text class=\"muted\">Zero hand-written VML/VSS parsers. Iterative 2,000-depth FYRE_WIRE_V1 codec over libcrane_mock.a.</Text>\n"
         << "        </Card>\n"
         << "        <Card title=\"Layer 2: fyre-dear-imgui\">\n"
@@ -342,10 +342,10 @@ std::string vmlForStaticRoute(std::string_view path) {
             "      Card.attr-demo { borderColor(attr(data-accent)); borderSize(2); cornerRadius(12); }\n"
             "    </style>";
         return wrapDoc(
-            "View Style Sheets (VSS 1.0)",
+            "View Style Sheets (VSS 1.1)",
             "    <VStack spacing=\"12\">\n"
             "      <Card id=\"vss-hero-card\" class=\"vss-hero\">\n"
-            "        <Heading class=\"vss-title\" level=\"1\">VSS 1.0 Cascade on Dear ImGui</Heading>\n"
+            "        <Heading class=\"vss-title\" level=\"1\">VSS 1.1 Cascade on Dear ImGui</Heading>\n"
             "        <Text class=\"vss-lead\">Resolved by crane-mock from external text/dear-imgui+vss + @import /styles/tokens.vss (text/vss) + inline &lt;style&gt;.</Text>\n"
             "        <Flow spacing=\"6\">\n"
             "          <Badge variant=\"accent\" text=\"@layer cascade\"/>\n"
@@ -446,7 +446,7 @@ std::string vmlForStaticRoute(std::string_view path) {
             "            <InputText id=\"form-name\" label=\"Project Name\" value=\"fyre-dear-imgui\" placeholder=\"Enter name...\"/>\n"
             "            <TextField id=\"form-host\" label=\"Origin URL\" value=\"https://demo.fyre.dev\"/>\n"
             "            <SecureField id=\"form-secret\" label=\"API Token\" value=\"secret-token\"/>\n"
-            "            <TextEditor id=\"form-notes\" label=\"Notes\" value=\"Bidirectional EditControl sync active.\" height=\"72\"/>\n"
+            "            <TextEditor id=\"form-notes\" label=\"Notes\" value=\"Unidirectional EditControl sync active.\" height=\"72\"/>\n"
             "            <DatePicker id=\"form-date\" label=\"Release\" value=\"2026-12-13\"/>\n"
             "            <MultiDatePicker id=\"form-multidate\" label=\"Milestones\" values=\"2026-12-13,2026-12-20\"/>\n"
             "          </Card>\n"
@@ -528,7 +528,7 @@ std::string vmlForStaticRoute(std::string_view path) {
             "      <Separator label=\"Collapsible Panels &amp; Tree Hierarchy\"/>\n"
             "      <CollapsingHeader title=\"CollapsingHeader (Default Open)\" defaultOpen=\"true\">\n"
             "        <TreeNode label=\"Workspace Root\" defaultOpen=\"true\">\n"
-            "          <TreeNode label=\"libs/fyre-bridge\"><Text class=\"muted\">crane-mock v0.2.0 wire bridge</Text></TreeNode>\n"
+            "          <TreeNode label=\"fyre-bridge-cpp\"><Text class=\"muted\">crane-mock v0.3.0 wire bridge</Text></TreeNode>\n"
             "          <TreeNode label=\"libs/fyre-dear-imgui\"><Text class=\"muted\">Immediate-mode ImGui runtime</Text></TreeNode>\n"
             "        </TreeNode>\n"
             "      </CollapsingHeader>\n"

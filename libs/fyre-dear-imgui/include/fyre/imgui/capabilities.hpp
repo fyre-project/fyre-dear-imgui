@@ -11,12 +11,13 @@
 
 namespace fyre::imgui {
 
-// Canonical capability IDs (SPEC.md §8.2)
+// All 7 canonical capability IDs (SPEC.md §8.2 & fyre-tck/fixtures/capabilities/schemas.json)
 namespace capability_id {
 inline constexpr std::string_view kClipboard = "fyre.clipboard";
 inline constexpr std::string_view kFilePicker = "fyre.filePicker";
 inline constexpr std::string_view kShare = "fyre.share";
-// Opt-in Layer-3 IDs (never registered by Layer 2):
+inline constexpr std::string_view kHaptics = "fyre.haptics";
+// Opt-in Layer-3 IDs (NEVER registered by Layer 2):
 inline constexpr std::string_view kGeolocation = "fyre.geolocation";
 inline constexpr std::string_view kMotion = "fyre.motion";
 inline constexpr std::string_view kNotifications = "fyre.notifications";
@@ -57,7 +58,15 @@ struct FilePickerRequest {
     std::string initialDirectory;
 };
 
-// Built-in Layer-2 user-initiated file picker capability (`fyre.filePicker`)
+struct PickedFileEntry {
+    std::string name;
+    std::string uri;
+    std::optional<std::string> mimeType;
+    std::optional<uint64_t> size;
+};
+
+// Built-in Layer-2 user-initiated file picker capability (`fyre.filePicker`).
+// Strictly user-initiated "pick" ONLY — arbitrary directory listing ("list") is forbidden.
 class ImGuiFilePickerCapability final : public FyreCapabilityProvider {
 public:
     using PickHandlerFn = std::function<std::vector<std::string>(const FilePickerRequest&)>;
@@ -92,7 +101,8 @@ struct SharePayload {
     std::string url;
 };
 
-// Built-in Layer-2 share capability (`fyre.share`)
+// Built-in Layer-2 share capability (`fyre.share`).
+// Enforces strict http/https allowlist via UrlContext::Share (rejects file://, javascript:, intent://, etc.).
 class ImGuiShareCapability final : public FyreCapabilityProvider {
 public:
     using ShareAdapterFn = std::function<bool(const SharePayload&)>;
@@ -111,6 +121,24 @@ private:
     mutable std::mutex m_mutex;
     ShareAdapterFn m_adapter;
     std::optional<SharePayload> m_lastShared;
+};
+
+// Optional Tier-A haptics capability (`fyre.haptics`)
+class ImGuiHapticsCapability final : public FyreCapabilityProvider {
+public:
+    using TriggerAdapterFn = std::function<bool(std::string_view style)>;
+
+    ImGuiHapticsCapability() = default;
+    explicit ImGuiHapticsCapability(TriggerAdapterFn adapter);
+
+    [[nodiscard]] std::string id() const override { return std::string(capability_id::kHaptics); }
+    [[nodiscard]] std::string invoke(std::string_view method, std::string_view payloadJson) override;
+
+    void setAdapter(TriggerAdapterFn adapter);
+
+private:
+    mutable std::mutex m_mutex;
+    TriggerAdapterFn m_adapter;
 };
 
 // Pluggable Authenticated Resource Fetchers (SPEC.md §8.2)

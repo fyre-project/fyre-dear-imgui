@@ -38,8 +38,8 @@ HeadlessRasterizer::HeadlessRasterizer(int width, int height) {
 }
 
 void HeadlessRasterizer::resize(int width, int height) {
-    m_width = std::max(1, width);
-    m_height = std::max(1, height);
+    m_width = std::clamp(width, 1, 16384);
+    m_height = std::clamp(height, 1, 16384);
     m_framebuffer.assign(static_cast<size_t>(m_width) * static_cast<size_t>(m_height) * 4u, 0u);
 }
 
@@ -54,8 +54,11 @@ ImTextureID HeadlessRasterizer::registerRgbaTexture(
     int width,
     int height,
     std::span<const uint8_t> rgbaPixels) {
-    if (width <= 0 || height <= 0
-        || rgbaPixels.size() < static_cast<size_t>(width) * static_cast<size_t>(height) * 4u) {
+    if (width <= 0 || height <= 0 || width > 16384 || height > 16384) {
+        return ImTextureID_Invalid;
+    }
+    const size_t expectedBytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+    if (rgbaPixels.size() < expectedBytes) {
         return ImTextureID_Invalid;
     }
     const uint64_t id = m_nextTexId++;
@@ -63,7 +66,7 @@ ImTextureID HeadlessRasterizer::registerRgbaTexture(
     tex.width = width;
     tex.height = height;
     tex.bytesPerPixel = 4;
-    tex.pixels.assign(rgbaPixels.begin(), rgbaPixels.begin() + static_cast<ptrdiff_t>(width * height * 4));
+    tex.pixels.assign(rgbaPixels.begin(), rgbaPixels.begin() + static_cast<ptrdiff_t>(expectedBytes));
     m_textures.insert_or_assign(id, std::move(tex));
     return static_cast<ImTextureID>(id);
 }

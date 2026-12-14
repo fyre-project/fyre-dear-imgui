@@ -6,6 +6,7 @@
 #include "fyre/imgui/capabilities.hpp"
 #include "fyre/imgui/devtools.hpp"
 #include "fyre/imgui/diagnostics.hpp"
+#include "fyre/imgui/dialect.hpp"
 #include "fyre/imgui/element_registry.hpp"
 #include "fyre/imgui/lifecycle.hpp"
 #include "fyre/imgui/media.hpp"
@@ -52,6 +53,8 @@ private:
 };
 
 // Per-Tab Runtime Session (SPEC.md §4.1)
+// Thread-safe via recursive_mutex against concurrent host callbacks and UI frame renders.
+// Strictly unidirectional: ZERO local DOM attribute mutation methods.
 class FyreTabSession {
 public:
     FyreTabSession(FyreEngine& engine, bridge::TabId tabId, std::shared_ptr<bridge::GeometrySnapshot> geometry);
@@ -76,6 +79,7 @@ public:
 
     [[nodiscard]] ImGuiRenderer& renderer() noexcept { return m_renderer; }
     [[nodiscard]] const ImGuiRenderer& renderer() const noexcept { return m_renderer; }
+    [[nodiscard]] std::recursive_mutex& sessionMutex() const noexcept { return m_sessionMutex; }
 
     // Navigation helpers
     void navigate(std::string_view url);
@@ -92,7 +96,7 @@ public:
     // Zero-JS lifecycle declarative actions ("retry" | "reload" | "back")
     void performLifecycleAction(std::string_view action);
 
-    // Input dispatch helpers (enforces FYRE-EVT-001 JSON validation & FYRE-EVT-002 frozen/disabled suppression)
+    // Strictly unidirectional InputEvent dispatch helpers (tags 0..6 ONLY, FYRE-EVT-001/002 enforced)
     bool dispatchActivate(bridge::NodeId nodeId, bool isFrozenSnapshot = false);
     bool dispatchEditControl(bridge::NodeId nodeId, const bridge::ControlState& state, bool isFrozenSnapshot = false);
     bool dispatchKey(
@@ -110,20 +114,13 @@ public:
         std::string name,
         std::optional<std::string> detailJson = std::nullopt,
         bool isFrozenSnapshot = false);
-    bool dispatchAttributeMutation(
-        bridge::NodeId nodeId,
-        std::string attrName,
-        std::optional<std::string> attrValue,
-        std::string eventName,
-        std::optional<std::string> detailJson = std::nullopt,
-        bool isFrozenSnapshot = false);
 
     // Render one ImGui frame of this tab (tree + modals + dialogs + lifecycle overlay)
     void renderFrame(float deltaSeconds = 1.0f / 60.0f);
 
-    // Environment & state restoration
+    // Environment & state restoration (physical TRBL CSSEnv)
     void setViewport(const bridge::ViewportMetrics& metrics);
-    void setCssEnv(const bridge::CssEnv& env);
+    void setCssEnv(const bridge::CSSEnv& env);
     void setVisibility(bool visible);
     [[nodiscard]] FyreRestorableSessionState captureRestorableState() const;
     bool restoreFromState(const FyreRestorableSessionState& state);
@@ -138,20 +135,29 @@ public:
 
     // Optional explicit lifecycle presentation override (used by /lifecycle showcase demos)
     void setLifecyclePresentationOverride(std::optional<bridge::LifecyclePresentation> pres) {
+        std::lock_guard lock(m_sessionMutex);
         m_lifecyclePresentationOverride = pres;
     }
     [[nodiscard]] std::optional<bridge::LifecyclePresentation> lifecyclePresentationOverride() const noexcept {
+        std::lock_guard lock(m_sessionMutex);
         return m_lifecyclePresentationOverride;
     }
-    void dismissLifecycleCover() noexcept { m_lifecycleCoverDismissed = true; }
-    [[nodiscard]] bool isLifecycleCoverDismissed() const noexcept { return m_lifecycleCoverDismissed; }
+    void dismissLifecycleCover() noexcept {
+        std::lock_guard lock(m_sessionMutex);
+        m_lifecycleCoverDismissed = true;
+    }
+    [[nodiscard]] bool isLifecycleCoverDismissed() const noexcept {
+        std::lock_guard lock(m_sessionMutex);
+        return m_lifecycleCoverDismissed;
+    }
 
 private:
-    bool checkInteractiveAllowed(bridge::NodeId nodeId, bool isFrozenSnapshot);
+    bool checkInteractiveAllowedLocked(bridge::NodeId nodeId, bool isFrozenSnapshot);
 
     FyreEngine& m_engine;
     bridge::TabId m_tabId = bridge::kInvalidTabId;
     std::shared_ptr<bridge::GeometrySnapshot> m_geometry;
+    mutable std::recursive_mutex m_sessionMutex;
     FyreNodeStore m_store;
     NavigationCoordinator m_navigation;
     PendingDialogQueue m_dialogs;
@@ -164,8 +170,8 @@ private:
 };
 
 struct FyreEngineConfig {
-    bridge::ClientProfile initialProfile = bridge::ClientProfile::dearImGuiDefault();
-    bridge::UserPreferences initialPreferences{};
+    bridge::ClientProfile initialProfile = makeDearImGuiDefaultProfile();
+    bridge::UserPreferences initialPreferences{bridge::ColorScheme::Dark, false, false};
     std::filesystem::path lifecycleCacheDir;
     std::filesystem::path fontCacheDir;
     FyreDeepLinkConfiguration deepLinkConfig{};

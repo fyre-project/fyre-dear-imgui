@@ -81,8 +81,8 @@ void testCategory2DialectManifestAndCaseSensitivity() {
         return std::string("{\"echo\":") + (arg.empty() ? "null" : std::string(arg)) + "}";
     }));
 
-    // All 8 exact lowercase reserved envelope tags MUST be rejected
-    for (const char* reserved : {"vml", "head", "body", "script", "style", "link", "title", "meta"}) {
+    // All 9 exact lowercase reserved envelope tags MUST be rejected (SPEC.md §3.2)
+    for (const char* reserved : {"vml", "head", "body", "title", "meta", "link", "script", "style", "template"}) {
         FYRE_CHECK(!engine.registerView(reserved, [](const FyreNode&, RenderContext&) {}));
     }
 
@@ -357,7 +357,7 @@ void testCategory6Vss10AndContextPartitioning() {
     // Register shared tokens.vss (text/vss) + dialect sheet (text/dear-imgui+vss)
     FYRE_CHECK(host->registerStylesheet(
         "/styles/tokens.vss",
-        kSharedVssMediaType,
+        bridge::kSharedVssMediaType,
         ":root { --accent: #f97316; --pad: 14; }\n"
         "@media (prefers-color-scheme: light) { :root { --accent: #2563eb; } }\n",
         true) == Status::Ok);
@@ -439,7 +439,7 @@ void testCategory7Lifecycle4TierAndDiskCache() {
     std::vector<std::string> codes;
     diag.addObserver([&](const DiagnosticEvent& ev) { codes.push_back(ev.code); });
 
-    FyreLifecycleTemplateStore store(tmpDir, &diag);
+    imgui::FyreLifecycleTemplateStore store(tmpDir, &diag);
 
     // Tier 4 fallback before anything is registered
     auto t4 = store.resolve(LifecycleKind::Disconnected, "https://app.fyre.dev/home");
@@ -473,13 +473,15 @@ void testCategory7Lifecycle4TierAndDiskCache() {
     FYRE_CHECK(t2.tier == LifecycleTier::PersistedRemoteHead);
     FYRE_CHECK(t2.vmlMarkup.find("Remote Custom Offline") != std::string::npos);
 
-    // Corrupt Tier 2 disk cache recovery -> emits FYRE-LIFECYCLE-001 and falls back cleanly to Tier 3!
+    // Corrupt Tier 2 disk cache recovery on cold restart -> emits FYRE-LIFECYCLE-001 and falls back cleanly to Tier 3!
     const auto diskPath = store.diskPathForOrigin("https://app.fyre.dev");
     {
         std::ofstream ofs(diskPath, std::ios::binary | std::ios::trunc);
         ofs << "{corrupt-json!!!";
     }
-    auto recovered = store.resolve(LifecycleKind::Disconnected, "https://app.fyre.dev/home");
+    imgui::FyreLifecycleTemplateStore coldStore(tmpDir, &diag);
+    FYRE_CHECK(coldStore.registerBundledVml(bundledVml));
+    auto recovered = coldStore.resolve(LifecycleKind::Disconnected, "https://app.fyre.dev/home");
     FYRE_CHECK(recovered.tier == LifecycleTier::Bundled);
     FYRE_CHECK(std::find(codes.begin(), codes.end(), diag_code::kLifecycleCache) != codes.end());
 
@@ -491,7 +493,7 @@ void testCategory7Lifecycle4TierAndDiskCache() {
     for (const auto& entry : std::filesystem::directory_iterator(tmpDir, ec)) {
         if (entry.path().extension() == ".json") ++jsonFiles;
     }
-    FYRE_CHECK(jsonFiles <= FyreLifecycleTemplateStore::kMaxCachedOrigins);
+    FYRE_CHECK(jsonFiles <= imgui::FyreLifecycleTemplateStore::kMaxCachedOrigins);
 
     // PWA Reachability: Connected offline PWA page MUST NOT auto-reload on reconnect!
     FyreReachabilityMonitor reach;
@@ -573,11 +575,11 @@ void testCategory8NavigationDialogsDeepLinksAndMedia() {
 
     // Fonts: WOFF/WOFF2 -> FYRE-FONT-002, >16MiB or corrupt -> FYRE-FONT-001, valid SFNT -> Loaded
     std::vector<uint8_t> woff2Bytes = {'w', 'O', 'F', '2', 0, 1, 2, 3, 4, 5, 6, 7};
-    FYRE_CHECK(engine.fontRegistry().registerFontBytes(FontFacePayload{"TestWoff", std::nullopt, 400, FontStyle::Normal, FontDisplay::Swap, std::nullopt, std::nullopt}, woff2Bytes) == FontLoadOutcome::RejectedWoff);
+    FYRE_CHECK(engine.fontRegistry().registerFontBytes(FontFacePayload{0, "TestWoff", 400, FontStyle::Normal, FontDisplay::Swap, std::nullopt, std::nullopt}, woff2Bytes) == FontLoadOutcome::RejectedWoff);
     std::vector<uint8_t> corruptBytes = {'B', 'A', 'D', '!', 0, 1, 2, 3, 4, 5, 6, 7};
-    FYRE_CHECK(engine.fontRegistry().registerFontBytes(FontFacePayload{"TestBad", std::nullopt, 400, FontStyle::Normal, FontDisplay::Swap, std::nullopt, std::nullopt}, corruptBytes) == FontLoadOutcome::RejectedInvalid);
+    FYRE_CHECK(engine.fontRegistry().registerFontBytes(FontFacePayload{0, "TestBad", 400, FontStyle::Normal, FontDisplay::Swap, std::nullopt, std::nullopt}, corruptBytes) == FontLoadOutcome::RejectedInvalid);
     std::vector<uint8_t> validSfntHeader = {0x00, 0x01, 0x00, 0x00, 0, 1, 0, 0, 0, 0, 0, 0};
-    FYRE_CHECK(engine.fontRegistry().registerFontBytes(FontFacePayload{"Inter", std::nullopt, 700, FontStyle::Normal, FontDisplay::Swap, std::nullopt, std::nullopt}, validSfntHeader) == FontLoadOutcome::Loaded);
+    FYRE_CHECK(engine.fontRegistry().registerFontBytes(FontFacePayload{0, "Inter", 700, FontStyle::Normal, FontDisplay::Swap, std::nullopt, std::nullopt}, validSfntHeader) == FontLoadOutcome::Loaded);
     FYRE_CHECK(engine.fontRegistry().matchFont("inter", 600, FontStyle::Normal).has_value());
 
     // CustomEvent JSON validation (FYRE-EVT-001) & frozen snapshot suppression (FYRE-EVT-002)
@@ -589,8 +591,8 @@ void testCategory8NavigationDialogsDeepLinksAndMedia() {
     FYRE_CHECK(!tab->dispatchCustomEvent(btn->id, "bad", "{\"x\":NaN}", false));
     FYRE_CHECK(!tab->dispatchActivate(btn->id, /*isFrozenSnapshot=*/true));
 
-    // All 22 canonical diagnostic codes exist + Release/Debug default severity + 1,024-key dedup ring
-    FYRE_CHECK(FyreDiagnostics::allCanonicalCodes().size() == 22);
+    // All 23 canonical diagnostic codes exist (including FYRE-TAG-004) + Release/Debug default severity + 1,024-key dedup ring
+    FYRE_CHECK(FyreDiagnostics::allCanonicalCodes().size() == 23);
     FyreDiagnostics dedupDiag;
 #ifdef NDEBUG
     FYRE_CHECK(dedupDiag.minimumSeverity() == DiagnosticSeverity::Error);
@@ -728,7 +730,7 @@ void testMidFrameFontAtlasSafetyAndZeroUaf() {
     ImGui::NewFrame();
     ImGui::GetIO().Fonts->Locked = true; // Simulate locked atlas explicitly
     const auto outcome = engine.fontRegistry().registerFontBytes(
-        FontFacePayload{"CustomRoboto", std::nullopt, 500, FontStyle::Normal, FontDisplay::Swap, std::nullopt, std::nullopt},
+        FontFacePayload{0, "CustomRoboto", 500, FontStyle::Normal, FontDisplay::Swap, std::nullopt, std::nullopt},
         realTtfBytes,
         18.0f);
     FYRE_CHECK(outcome == FontLoadOutcome::Loaded);
@@ -771,21 +773,24 @@ void testTextureDestroyerAndAsyncImageEmptyPhase() {
         destroyedIds.push_back(id);
     });
 
-    // Insert 70 images with GPU texture IDs into 64-entry LRU -> 6 evicted immediately
+    // Insert 70 images with GPU texture IDs into 64-entry LRU -> 6 queued for GL-thread destruction
     for (uint64_t i = 1; i <= 70; ++i) {
         DecodedImage img;
         img.width = 4;
         img.height = 4;
         img.rgbaPixels.assign(4 * 4 * 4, 255u);
-        img.gpuTextureId = i;
+        img.storeGpuTextureId(i);
         engine.imageLoader().putDecoded("https://cdn.fyre.dev/img-" + std::to_string(i) + ".png", std::move(img));
     }
     FYRE_CHECK(engine.imageLoader().cacheSize() == FyreImageLoader::kDefaultLruCapacity);
+    FYRE_CHECK(engine.imageLoader().pendingDestroyTextureCount() == 6);
+    engine.imageLoader().flushPendingTextureDestroys();
     FYRE_CHECK(destroyedIds.size() == 6);
 
-    // Memory pressure clears cache and destroys ALL remaining 64 GPU textures!
+    // Memory pressure clears cache and queues ALL remaining 64 GPU textures for GL-thread destruction!
     engine.handleMemoryPressure(2);
     FYRE_CHECK(engine.imageLoader().cacheSize() == 0);
+    engine.imageLoader().flushPendingTextureDestroys();
     FYRE_CHECK(destroyedIds.size() == 70);
 
     // Non-blocking AsyncImage loadAsync -> returns AsyncImagePhase::Empty while worker decodes!
@@ -980,16 +985,15 @@ void testInteractiveImGuiIoControlsAndModals() {
     stepFrame();
     stepFrame();
 
-    // 7. <Modal isPresented="true"> closes cleanly and mutates isPresented="false"
+    // 7. <Modal isPresented="true"> closes strictly unidirectionally: emits CustomEvent("dismiss") with ZERO local DOM mutation!
     tab->navigate("https://demo.fyre.dev/modal");
     stepFrame();
     stepFrame();
     const auto* modalNode = tab->store().findByAttrId("m-pres");
     FYRE_CHECK(modalNode != nullptr);
     FYRE_CHECK(modalNode->attribute("isPresented") == std::optional<std::string_view>("true"));
-    // Trigger modal Close button via keyboard Enter/Tab or directly verify isPresented mutation on close
     recordedInputs.clear();
-    // Navigate keyboard focus to the "Close" button inside modal and press Space/Enter
+    // Navigate keyboard focus to the "Close" button inside modal and press Space
     ImGui::GetIO().AddKeyEvent(ImGuiKey_Tab, true);
     stepFrame();
     ImGui::GetIO().AddKeyEvent(ImGuiKey_Tab, false);
@@ -997,7 +1001,22 @@ void testInteractiveImGuiIoControlsAndModals() {
     stepFrame();
     ImGui::GetIO().AddKeyEvent(ImGuiKey_Space, false);
     stepFrame();
+    bool sawModalDismiss = false;
+    for (const auto& ev : recordedInputs) {
+        if (ev.tag == InputEventTag::CustomEvent && ev.nodeId == modalNode->id && ev.name == "dismiss") {
+            sawModalDismiss = true;
+        }
+    }
+    FYRE_CHECK(sawModalDismiss);
+    // Strict unidirectional invariant: client NEVER mutated DOM attribute locally!
+    FYRE_CHECK(modalNode->attribute("isPresented") == std::optional<std::string_view>("true"));
+    // Server/host responds authoritatively with SetAttribute(isPresented="false"), then later reopens cleanly!
+    FYRE_CHECK(host->emitOps(tid, {RenderOp::setAttribute(modalNode->id, "isPresented", "false")}) == Status::Ok);
+    stepFrame();
     FYRE_CHECK(modalNode->attribute("isPresented") == std::optional<std::string_view>("false"));
+    FYRE_CHECK(host->emitOps(tid, {RenderOp::setAttribute(modalNode->id, "isPresented", "true")}) == Status::Ok);
+    stepFrame();
+    FYRE_CHECK(modalNode->attribute("isPresented") == std::optional<std::string_view>("true"));
 
     // 8. Sheet & FullScreenCover dismiss NEVER hijacks goBack() to previous route!
     tab->navigate("https://demo.fyre.dev/page-a");
@@ -1065,6 +1084,351 @@ void testInteractiveImGuiIoControlsAndModals() {
     }
 
     engine.fontRegistry().resetUiFonts();
+    engine.imageLoader().setTextureDestroyer({});
+    engine.shutdown();
+}
+
+void testCategory11HardeningVirtualizationSecurityAndUnidirectional() {
+    // 1. ImGui label injection sanitization (## / ### escaping)
+    {
+        const std::string sanitized = ImGuiRenderer::sanitizeLabel("Click###hijack##id");
+        FYRE_CHECK(sanitized.find("##") == std::string::npos);
+        FYRE_CHECK(sanitized.find("Click") != std::string::npos);
+        FYRE_CHECK(ImGuiRenderer::sanitizeLabel("Normal #1 Label") == "Normal #1 Label");
+    }
+
+    // 2. Unidirectional EditControl monotonic editRevision + SetControlState reconciliation + IME protection
+    {
+        auto host = std::make_shared<ProgrammaticMockHost>(kDialectName);
+        FyreEngine engine(host);
+        engine.diagnostics().setMirrorToStderr(false);
+        FYRE_CHECK(engine.start() == Status::Ok);
+
+        TabId tid = 0;
+        FYRE_CHECK(engine.createTab("https://demo.fyre.dev/uni", tid) == Status::Ok);
+        auto* tab = engine.tabSession(tid);
+        FYRE_CHECK(tab != nullptr);
+
+        SubtreeNode inputNode;
+        inputNode.id = 10;
+        inputNode.kind = NodeKind::Element;
+        inputNode.tagName = "InputText";
+        inputNode.setAttribute("value", "orig");
+        inputNode.controlState = ControlState::text("orig", 4, 4);
+        RenderCommit c1;
+        c1.tabId = tid;
+        c1.sequence = 1;
+        c1.ops.push_back(RenderOp::resetDocument(inputNode));
+        host->emitCommit(c1);
+
+        FYRE_CHECK(tab->dispatchEditControl(10, ControlState::text("A", 1, 1), false));
+        FYRE_CHECK(tab->dispatchEditControl(10, ControlState::text("AB", 2, 2), false));
+        const auto recorded = host->queryRecordedInputs();
+        FYRE_CHECK(recorded.size() == 2);
+        FYRE_CHECK(recorded[0].event.tag == InputEventTag::EditControl && recorded[0].event.editRevision == 1);
+        FYRE_CHECK(recorded[1].event.tag == InputEventTag::EditControl && recorded[1].event.editRevision == 2);
+        // DOM attribute NEVER mutated locally!
+        FYRE_CHECK(tab->store().findNode(10)->attribute("value") == std::optional<std::string_view>("orig"));
+
+        // Stale ack (rev 1 < 2) MUST NOT clobber draft "AB"
+        RenderCommit cStale;
+        cStale.tabId = tid;
+        cStale.sequence = 2;
+        cStale.ops.push_back(RenderOp::setControlState(10, ControlState::text("A", 1, 1), /*ack=*/1));
+        host->emitCommit(cStale);
+        FYRE_CHECK(tab->store().findNode(10)->displayedControlState().textValue == "AB");
+
+        // IME composition protects draft against server overwrite until End
+        FYRE_CHECK(tab->dispatchIme(10, ImePhase::Start, "ni", false));
+        FYRE_CHECK(tab->store().findNode(10)->imeComposing);
+        FYRE_CHECK(tab->dispatchIme(10, ImePhase::End, "你", false));
+        FYRE_CHECK(!tab->store().findNode(10)->imeComposing);
+
+        // Server override (ack == 0) authoritatively replaces text
+        RenderCommit cReset;
+        cReset.tabId = tid;
+        cReset.sequence = 3;
+        cReset.ops.push_back(RenderOp::setControlState(10, ControlState::text("RESET", 5, 5), /*ack=*/0));
+        host->emitCommit(cReset);
+        FYRE_CHECK(tab->store().findNode(10)->displayedControlState().textValue == "RESET");
+        engine.shutdown();
+    }
+
+    // 3. 10,000-row ImGuiListClipper virtualization (<List>, <LazyVStack>, <Table>) + Cache/UI State Pruning!
+    {
+        auto host = std::make_shared<ProgrammaticMockHost>(kDialectName);
+        FyreEngine engine(host);
+        engine.diagnostics().setMirrorToStderr(false);
+        FYRE_CHECK(engine.start() == Status::Ok);
+
+        TabId tid = 0;
+        FYRE_CHECK(engine.createTab("https://demo.fyre.dev/virt", tid) == Status::Ok);
+        auto* tab = engine.tabSession(tid);
+        FYRE_CHECK(tab != nullptr);
+
+        HeadlessImGuiScope scope(960, 540);
+        (void)engine.fontRegistry().loadDefaultUiFonts(16.0f);
+
+        auto build10kTree = [](std::string_view containerTag, bool isTable) {
+            SubtreeNode root;
+            root.id = 1;
+            root.kind = NodeKind::Element;
+            root.tagName = std::string(containerTag);
+            root.setAttribute("height", "320");
+            if (isTable) {
+                SubtreeNode c1;
+                c1.id = 2;
+                c1.kind = NodeKind::Element;
+                c1.tagName = "TableColumn";
+                c1.setAttribute("label", "Row");
+                root.children.push_back(std::move(c1));
+            }
+            NodeId nextId = 10;
+            for (int i = 0; i < 10000; ++i) {
+                SubtreeNode row;
+                row.id = nextId++;
+                row.kind = NodeKind::Element;
+                row.tagName = isTable ? "TableRow" : "Text";
+                if (isTable) {
+                    SubtreeNode cell;
+                    cell.id = nextId++;
+                    cell.kind = NodeKind::Element;
+                    cell.tagName = "Text";
+                    SubtreeNode txt;
+                    txt.id = nextId++;
+                    txt.kind = NodeKind::Text;
+                    txt.textValue = "Table row #" + std::to_string(i);
+                    cell.children.push_back(std::move(txt));
+                    row.children.push_back(std::move(cell));
+                } else {
+                    SubtreeNode txt;
+                    txt.id = nextId++;
+                    txt.kind = NodeKind::Text;
+                    txt.textValue = "List row #" + std::to_string(i);
+                    row.children.push_back(std::move(txt));
+                }
+                root.children.push_back(std::move(row));
+            }
+            return root;
+        };
+
+        uint64_t seq = 1;
+        for (const auto& [tag, isTable] : std::vector<std::pair<std::string_view, bool>>{
+                 {"List", false},
+                 {"LazyVStack", false},
+                 {"Table", true}}) {
+            RenderCommit rc;
+            rc.tabId = tid;
+            rc.sequence = seq++;
+            rc.ops.push_back(RenderOp::resetDocument(build10kTree(tag, isTable)));
+            host->emitCommit(rc);
+
+            // Warm-up + timed steady frame
+            scope.renderOneFrame([&]() { tab->renderFrame(1.0f / 60.0f); }, false);
+            const auto t0 = std::chrono::steady_clock::now();
+            scope.renderOneFrame([&]() { tab->renderFrame(1.0f / 60.0f); }, false);
+            const double frameMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+            const size_t renderedRows = tab->renderer().lastFrameVirtualizedRowsRendered();
+            FYRE_CHECK(renderedRows > 0 && renderedRows < 150);
+            FYRE_CHECK(frameMs < 16.0);
+        }
+
+        // Per-node cache & UI state pruning on RemoveNode and ResetDocument
+        SubtreeNode richRoot;
+        richRoot.id = 50000;
+        richRoot.tagName = "VStack";
+        SubtreeNode inp;
+        inp.id = 50001;
+        inp.tagName = "InputText";
+        inp.setAttribute("label", "Malicious###Injected");
+        inp.setAttribute("value", "abc");
+        SubtreeNode md;
+        md.id = 50002;
+        md.tagName = "Markdown";
+        SubtreeNode mdTxt;
+        mdTxt.id = 50003;
+        mdTxt.kind = NodeKind::Text;
+        mdTxt.textValue = "# Heading\n- bullet **bold**";
+        md.children.push_back(std::move(mdTxt));
+        SubtreeNode canvas;
+        canvas.id = 50004;
+        canvas.tagName = "Canvas";
+        canvas.setAttribute("commands", "[{\"op\":\"rect\",\"x\":4,\"y\":4,\"w\":20,\"h\":20,\"fill\":\"#f97316\"}]");
+        richRoot.children.push_back(std::move(inp));
+        richRoot.children.push_back(std::move(md));
+        richRoot.children.push_back(std::move(canvas));
+
+        RenderCommit rcRich;
+        rcRich.tabId = tid;
+        rcRich.sequence = seq++;
+        rcRich.ops.push_back(RenderOp::resetDocument(richRoot));
+        host->emitCommit(rcRich);
+        scope.renderOneFrame([&]() { tab->renderFrame(1.0f / 60.0f); }, false);
+        const size_t trackedBeforeRemove = tab->renderer().trackedUiStateCount();
+        FYRE_CHECK(trackedBeforeRemove >= 3);
+
+        RenderCommit rcRem;
+        rcRem.tabId = tid;
+        rcRem.sequence = seq++;
+        rcRem.ops.push_back(RenderOp::removeNode(50001));
+        rcRem.ops.push_back(RenderOp::removeNode(50002));
+        rcRem.ops.push_back(RenderOp::removeNode(50004));
+        host->emitCommit(rcRem);
+        FYRE_CHECK(tab->renderer().trackedUiStateCount() < trackedBeforeRemove);
+
+        engine.fontRegistry().resetUiFonts();
+        engine.shutdown();
+    }
+
+    // 4. Security: PNG 5000x5000 IHDR bomb rejected BEFORE allocation, arbitrary local files rejected,
+    //    fyre://../admin rejected, filePicker.list rejected, share file:// rejected
+    {
+        // Construct minimal PNG signature + IHDR chunk claiming 5000 x 5000 (no IDAT needed — must reject on IHDR!)
+        std::vector<uint8_t> pngBomb = {
+            0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, // PNG sig
+            0x00, 0x00, 0x00, 0x0D,                       // IHDR length = 13
+            'I', 'H', 'D', 'R',
+            0x00, 0x00, 0x13, 0x88,                       // width = 5000 (> 4096 cap!)
+            0x00, 0x00, 0x13, 0x88,                       // height = 5000
+            8, 6, 0, 0, 0,                                // bitDepth=8, colorType=RGBA, comp=0, filter=0, interlace=0
+            0, 0, 0, 0                                    // dummy CRC
+        };
+        FYRE_CHECK(!FyreImageLoader::decodePng(pngBomb).has_value());
+
+        FyreDiagnostics diag;
+        diag.setMirrorToStderr(false);
+        FyreImageLoader imgLoader(&diag);
+        FYRE_CHECK(imgLoader.load("/etc/passwd").phase == AsyncImagePhase::Failure);
+        FYRE_CHECK(imgLoader.load("file:///etc/passwd").phase == AsyncImagePhase::Failure);
+        FYRE_CHECK(imgLoader.load("../../../etc/passwd").phase == AsyncImagePhase::Failure);
+
+        FyreFontRegistry fontReg(&diag);
+        FYRE_CHECK(fontReg.loadFontFace(FontFacePayload{1, "Evil", 400, FontStyle::Normal, FontDisplay::Swap, std::string("/etc/passwd"), std::nullopt}) == FontLoadOutcome::RejectedInvalid);
+        FYRE_CHECK(fontReg.loadFontFace(FontFacePayload{1, "Evil2", 400, FontStyle::Normal, FontDisplay::Swap, std::string("file:///etc/passwd"), std::nullopt}) == FontLoadOutcome::RejectedInvalid);
+
+        FyreDeepLinkConfiguration dlCfg;
+        dlCfg.customSchemeToOrigin["fyre"] = "https://demo.fyre.dev";
+        FyreDeepLinkRouter dlRouter(dlCfg);
+        FYRE_CHECK(!dlRouter.resolve("fyre://../admin", &diag).has_value());
+        FYRE_CHECK(!SafeAttributes::sanitizeUrl("fyre://../admin", UrlContext::DeepLink, &diag).has_value());
+
+        ImGuiFilePickerCapability fp;
+        FYRE_CHECK(fp.invoke("list", "{\"path\":\"/\"}").find("\"error\"") != std::string::npos);
+        FYRE_CHECK(fp.invoke("listDirectory", "{\"path\":\"/\"}").find("\"error\"") != std::string::npos);
+        FYRE_CHECK(fp.invoke("readdir", "{\"path\":\"/\"}").find("\"error\"") != std::string::npos);
+        FYRE_CHECK(fp.invoke("scan", "{\"path\":\"/\"}").find("\"error\"") != std::string::npos);
+
+        ImGuiShareCapability share;
+        FYRE_CHECK(share.invoke("share", "{\"url\":\"file:///etc/passwd\"}").find("\"error\"") != std::string::npos);
+        FYRE_CHECK(share.invoke("share", "{\"url\":\"javascript:alert(1)\"}").find("\"error\"") != std::string::npos);
+    }
+
+    // 5. Binary CRANE_EVENT_FONT_FACE with fontBytes + non-zero nodeId dispatches "load"/"error" CustomEvents
+    //    AND physical TRBL CSSEnv round-trip + setCssEnv!
+    {
+        auto host = std::make_shared<LocalVmlMockHost>(kDialectName);
+        FyreEngine engine(host);
+        engine.diagnostics().setMirrorToStderr(false);
+        FYRE_CHECK(engine.start() == Status::Ok);
+
+        TabId tid = 0;
+        FYRE_CHECK(engine.createTab("", tid) == Status::Ok);
+        auto* tab = engine.tabSession(tid);
+        FYRE_CHECK(tab != nullptr);
+
+        // Push physical TRBL CSSEnv cleanly
+        const CSSEnv env{59.0, 0.0, 34.0, 12.5, 300.0};
+        tab->setCssEnv(env);
+        WireEncoder envEnc;
+        envEnc.writeCssEnv(env);
+        const auto envDec = decodeCssEnv(envEnc.span());
+        FYRE_CHECK(envDec.ok() && *envDec.value == env);
+
+        // Valid SFNT fontBytes -> dispatches "load" CustomEvent on nodeId 42
+        std::vector<uint8_t> validSfnt = {0x00, 0x01, 0x00, 0x00, 0, 1, 0, 0, 0, 0, 0, 0};
+        host->emitFontFace(FontFacePayload{42, "WireSans", 600, FontStyle::Normal, FontDisplay::Swap, std::nullopt, validSfnt});
+        // Corrupt fontBytes -> dispatches "error" CustomEvent on nodeId 43
+        std::vector<uint8_t> badFont = {'w', 'O', 'F', '2', 0, 1, 2, 3, 4, 5, 6, 7};
+        host->emitFontFace(FontFacePayload{43, "WireBad", 400, FontStyle::Normal, FontDisplay::Swap, std::nullopt, badFont});
+
+        const auto inputs = host->queryRecordedInputs();
+        bool sawLoad = false;
+        bool sawErr = false;
+        for (const auto& rec : inputs) {
+            if (rec.event.tag == InputEventTag::CustomEvent && rec.event.nodeId == 42 && rec.event.name == "load") {
+                sawLoad = true;
+            }
+            if (rec.event.tag == InputEventTag::CustomEvent && rec.event.nodeId == 43 && rec.event.name == "error") {
+                sawErr = true;
+            }
+        }
+        FYRE_CHECK(sawLoad);
+        FYRE_CHECK(sawErr);
+        engine.shutdown();
+    }
+
+    // 6. Bounded decode worker pool (<= 3 threads even under 20 concurrent async requests)
+    {
+        HeadlessRasterizer pngMaker(6, 6);
+        pngMaker.rasterize(nullptr, IM_COL32(34, 197, 94, 255));
+        const std::vector<uint8_t> validPng = pngMaker.encodePng();
+
+        class PoolTestFetcher final : public FyreImageResourceFetcher {
+        public:
+            explicit PoolTestFetcher(std::vector<uint8_t> png) : m_png(std::move(png)) {}
+            std::optional<FetchedResource> fetchImageData(std::string_view, size_t) override {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                return FetchedResource{m_png, "image/png", 200, std::nullopt};
+            }
+        private:
+            std::vector<uint8_t> m_png;
+        };
+
+        FyreDiagnostics diag;
+        diag.setMirrorToStderr(false);
+        FyreImageLoader loader(&diag);
+        loader.setFetcher(std::make_shared<PoolTestFetcher>(validPng));
+        for (int i = 0; i < 20; ++i) {
+            (void)loader.loadAsync("https://cdn.fyre.dev/pool-" + std::to_string(i) + ".png");
+        }
+        FYRE_CHECK(loader.workerThreadCount() <= FyreImageLoader::kDecodeWorkerThreads);
+        loader.waitForPendingLoads();
+        FYRE_CHECK(loader.cacheSize() == 20);
+    }
+
+    // 7. Debug-only DevToolsServer security: loopback host check + 256-bit Bearer auth (401) + Origin check (403)
+#ifndef NDEBUG
+    {
+        auto host = std::make_shared<LocalVmlMockHost>(kDialectName);
+        FyreEngine engine(host);
+        engine.diagnostics().setMirrorToStderr(false);
+        FYRE_CHECK(engine.start() == Status::Ok);
+
+        DevToolsInfo badInfo;
+        FYRE_CHECK(!engine.devToolsServer().start(DevToolsOptions{true, "0.0.0.0", 9222, true, 0}, badInfo));
+        bool sawDt001 = false;
+        for (const auto& ev : engine.diagnostics().recentEvents()) {
+            if (ev.code == diag_code::kDevToolsFailed) sawDt001 = true;
+        }
+        FYRE_CHECK(sawDt001);
+
+        DevToolsInfo okInfo;
+        FYRE_CHECK(engine.devToolsServer().start(DevToolsOptions{true, "127.0.0.1", 0, true, 0}, okInfo));
+        const std::string token(engine.devToolsServer().authToken());
+        FYRE_CHECK(token.size() == 64); // 256-bit hex CSPRNG token
+        FYRE_CHECK(engine.devToolsServer().authorizeRequest("", "") == 401);
+        FYRE_CHECK(engine.devToolsServer().authorizeRequest("Bearer wrong-token", "") == 401);
+        FYRE_CHECK(engine.devToolsServer().authorizeRequest("Bearer " + token, "https://evil.example") == 403);
+        FYRE_CHECK(engine.devToolsServer().authorizeRequest("Bearer " + token, "http://127.0.0.1:9222") == 200);
+        int status = 0;
+        const std::string resp = engine.devToolsServer().dispatchAuthorizedMcpTool(
+            "fyre.getManifest", "{}", "Bearer " + token, "", 0, status);
+        FYRE_CHECK(status == 200 && resp.find("\"dear-imgui\"") != std::string::npos);
+        engine.devToolsServer().stop();
+        engine.shutdown();
+    }
+#endif
 }
 
 } // namespace
@@ -1081,11 +1445,12 @@ int main() {
     testMidFrameFontAtlasSafetyAndZeroUaf();
     testTextureDestroyerAndAsyncImageEmptyPhase();
     testInteractiveImGuiIoControlsAndModals();
+    testCategory11HardeningVirtualizationSecurityAndUnidirectional();
 
     if (g_failures > 0) {
         std::cerr << "fyre_dear_imgui_tests FAILED with " << g_failures << " error(s).\n";
         return 1;
     }
-    std::cout << "fyre_dear_imgui_tests PASSED (all Layer-2 conformance categories verified).\n";
+    std::cout << "fyre_dear_imgui_tests PASSED (all 11 Layer-2 conformance categories verified).\n";
     return 0;
 }

@@ -1,5 +1,6 @@
 #include "fyre/imgui/element_registry.hpp"
 
+#include "fyre/imgui/dialect.hpp"
 #include "fyre/imgui/json_utils.hpp"
 #include "fyre/imgui/safe_attributes.hpp"
 
@@ -43,9 +44,8 @@ FyreElementRegistry::FyreElementRegistry(FyreDiagnostics* diagnostics)
 }
 
 bool FyreElementRegistry::isReservedEnvelopeTag(std::string_view tagName) noexcept {
-    // Exact 8 lowercase VML Core envelope tags ONLY (PascalCase <Link>, <Title> MUST be accepted!)
-    return tagName == "vml" || tagName == "head" || tagName == "body" || tagName == "script"
-        || tagName == "style" || tagName == "link" || tagName == "title" || tagName == "meta";
+    // Exact 9 lowercase VML 2.1 Core envelope tags ONLY (PascalCase <Link>, <Title> MUST be accepted!)
+    return bridge::isReservedEnvelopeTag(tagName);
 }
 
 bool FyreElementRegistry::isValidDialectTagName(std::string_view tagName) noexcept {
@@ -66,17 +66,19 @@ bool FyreElementRegistry::isValidDialectTagName(std::string_view tagName) noexce
 
 void FyreElementRegistry::registerBuiltInElements() {
     using CS = bridge::ControlStateSchema;
+    // 1:1 Manifest Truth Table: EVERY advertised element, attribute, template slot, control state,
+    // and event below is genuinely implemented in ImGuiRenderer (zero ghost entries!).
     const std::vector<bridge::ElementDefinitionSpec> builtIns = {
         // Windows, Panels & Containers
-        makeSpec("Window", {"title", "id", "class", "style", "open", "flags"}, false, CS::None, "region"),
-        makeSpec("Child", {"id", "class", "style", "border", "width", "height"}, false, CS::None, "region"),
+        makeSpec("Window", {"title", "open", "flags", "border", "width", "height", "id", "class", "style"}, false, CS::None, "region"),
+        makeSpec("Child", {"border", "width", "height", "id", "class", "style"}, false, CS::None, "region"),
         makeSpec("VStack", {"spacing", "alignment", "id", "class", "style"}, false, CS::None, "group"),
-        makeSpec("HStack", {"spacing", "alignment", "id", "class", "style"}, false, CS::None, "group"),
+        makeSpec("HStack", {"spacing", "alignment", "wrap", "id", "class", "style"}, false, CS::None, "group"),
         makeSpec("ZStack", {"alignment", "id", "class", "style"}, false, CS::None, "group"),
         makeSpec("Group", {"id", "class", "style"}, false, CS::None, "group"),
-        makeSpec("ScrollView", {"axes", "showsIndicators", "id", "class", "style"}, false, CS::None, "region"),
+        makeSpec("ScrollView", {"axes", "showsIndicators", "border", "width", "height", "id", "class", "style"}, false, CS::None, "region"),
         makeSpec("Section", {"header", "footer", "title", "id", "class", "style"}, false, CS::None, "region", {"header", "footer"}),
-        makeSpec("Card", {"title", "subtitle", "id", "class", "style"}, false, CS::None, "region", {"header", "footer"}),
+        makeSpec("Card", {"title", "subtitle", "header", "footer", "id", "class", "style"}, false, CS::None, "region", {"header", "footer"}),
         makeSpec("Grid", {"columns", "spacing", "id", "class", "style"}, false, CS::None, "grid"),
         makeSpec("HGrid", {"rows", "spacing", "id", "class", "style"}, false, CS::None, "grid"),
         makeSpec("VGrid", {"columns", "spacing", "id", "class", "style"}, false, CS::None, "grid"),
@@ -87,27 +89,28 @@ void FyreElementRegistry::registerBuiltInElements() {
         makeSpec("DisclosureGroup", {"label", "title", "isExpanded", "id", "class", "style"}, false, CS::Checked, "button", {"label"}, false, {"isExpanded"}, {}, {"change"}),
         makeSpec("GroupBox", {"label", "title", "id", "class", "style"}, false, CS::None, "group", {"label"}),
 
-        // Tabs, Tables & Lists
+        // Tabs, Tables & Virtualized Lists
         makeSpec("TabBar", {"selected", "selection", "id", "class", "style"}, false, CS::Selection, "tablist", {}, false, {"selected"}, {}, {"change"}),
         makeSpec("TabItem", {"title", "label", "value", "id", "class", "style"}, false, CS::None, "tab"),
         makeSpec("TabView", {"selection", "selected", "id", "class", "style"}, false, CS::Selection, "tablist", {}, false, {"selection"}, {}, {"change"}),
         makeSpec("Tab", {"title", "label", "value", "id", "class", "style"}, false, CS::None, "tab"),
-        makeSpec("Table", {"columns", "borders", "rowBg", "resizable", "sortable", "id", "class", "style"}, false, CS::Selection, "table", {}, false, {"selection"}, {}, {"select"}),
+        makeSpec("Table", {"columns", "borders", "rowBg", "resizable", "sortable", "height", "id", "class", "style"}, false, CS::Selection, "table", {}, false, {"selection"}, {}, {"select"}),
         makeSpec("TableColumn", {"title", "width", "id", "class", "style"}, false, CS::None, "columnheader"),
         makeSpec("TableRow", {"selected", "value", "id", "class", "style"}, false, CS::None, "row", {}, false, {}, {}, {"activate"}),
-        makeSpec("List", {"selection", "id", "class", "style"}, false, CS::Selection, "list", {}, false, {"selection"}, {}, {"select"}),
+        makeSpec("List", {"selection", "height", "border", "id", "class", "style"}, false, CS::Selection, "list", {}, false, {"selection"}, {}, {"select"}),
+        makeSpec("LazyVStack", {"spacing", "height", "id", "class", "style"}, false, CS::None, "list"),
         makeSpec("Form", {"id", "class", "style"}, false, CS::None, "form", {}, false, {}, {"submit", "reset"}, {"submit"}),
 
         // Navigation, Menus & Modals
         makeSpec("NavigationStack", {"title", "id", "class", "style"}, false, CS::None, "navigation"),
         makeSpec("NavigationSplitView", {"sidebarWidth", "id", "class", "style"}, false, CS::None, "navigation", {"sidebar", "detail"}),
-        makeSpec("NavigationLink", {"destination", "href", "title", "presentation", "id", "class", "style"}, false, CS::None, "link", {}, false, {}, {}, {"activate"}),
+        makeSpec("NavigationLink", {"destination", "href", "title", "label", "presentation", "id", "class", "style"}, false, CS::None, "link", {}, false, {}, {}, {"activate"}),
         makeSpec("MenuBar", {"id", "class", "style"}, false, CS::None, "menubar"),
         makeSpec("Menu", {"label", "title", "id", "class", "style"}, false, CS::None, "menu"),
         makeSpec("MenuItem", {"label", "title", "shortcut", "disabled", "id", "class", "style"}, false, CS::None, "menuitem", {}, false, {}, {}, {"activate"}),
-        makeSpec("Popup", {"open", "isPresented", "title", "id", "class", "style"}, false, CS::Checked, "dialog"),
-        makeSpec("Modal", {"open", "isPresented", "title", "id", "class", "style"}, false, CS::Checked, "dialog"),
-        makeSpec("Dialog", {"open", "title", "message", "id", "class", "style"}, false, CS::Checked, "dialog"),
+        makeSpec("Popup", {"open", "isPresented", "title", "message", "id", "class", "style"}, false, CS::Checked, "dialog", {}, false, {}, {}, {"dismiss"}),
+        makeSpec("Modal", {"open", "isPresented", "title", "message", "id", "class", "style"}, false, CS::Checked, "dialog", {}, false, {}, {}, {"dismiss"}),
+        makeSpec("Dialog", {"open", "isPresented", "title", "message", "id", "class", "style"}, false, CS::Checked, "dialog", {}, false, {}, {}, {"dismiss"}),
         makeSpec("Tooltip", {"text", "id", "class", "style"}, false, CS::None, "tooltip"),
 
         // Dividers & Spacers
@@ -116,7 +119,7 @@ void FyreElementRegistry::registerBuiltInElements() {
         makeSpec("Separator", {"label", "text", "id", "class", "style"}, false, CS::None, "separator"),
 
         // Typography & Display (Notice PascalCase <Title> and <Link>!)
-        makeSpec("Text", {"context", "id", "class", "style"}, false, CS::None, "text", {}, true),
+        makeSpec("Text", {"context", "content", "id", "class", "style"}, false, CS::None, "text", {}, true),
         makeSpec("Heading", {"level", "id", "class", "style"}, false, CS::None, "heading", {}, true),
         makeSpec("Title", {"level", "id", "class", "style"}, false, CS::None, "heading", {}, true),
         makeSpec("Label", {"title", "icon", "systemName", "id", "class", "style"}, false, CS::None, "text", {}, true),
@@ -130,7 +133,7 @@ void FyreElementRegistry::registerBuiltInElements() {
         makeSpec("Link", {"href", "destination", "title", "id", "class", "style"}, false, CS::None, "link", {}, false, {"href"}, {}, {"activate"}),
         makeSpec("ShareLink", {"item", "href", "title", "subject", "message", "id", "class", "style"}, false, CS::None, "button", {}, false, {}, {}, {"activate"}),
 
-        // Form Controls
+        // Form Controls (strictly unidirectional via EditControl + monotonic edit_revision)
         makeSpec("Checkbox", {"label", "checked", "isOn", "disabled", "id", "class", "style"}, true, CS::Checked, "checkbox", {}, false, {"checked"}, {}, {"change"}),
         makeSpec("Toggle", {"label", "isOn", "checked", "disabled", "id", "class", "style"}, true, CS::Checked, "switch", {}, false, {"isOn"}, {}, {"change"}),
         makeSpec("Switch", {"label", "isOn", "checked", "disabled", "id", "class", "style"}, true, CS::Checked, "switch", {}, false, {"isOn"}, {}, {"change"}),
@@ -145,17 +148,17 @@ void FyreElementRegistry::registerBuiltInElements() {
         makeSpec("InputText", {"label", "value", "placeholder", "hint", "disabled", "id", "class", "style"}, true, CS::Text, "textbox", {}, false, {"value"}, {"focus"}, {"input", "change"}),
         makeSpec("TextField", {"label", "value", "placeholder", "prompt", "disabled", "id", "class", "style"}, true, CS::Text, "textbox", {}, false, {"value"}, {"focus"}, {"input", "change"}),
         makeSpec("SecureField", {"label", "value", "placeholder", "disabled", "id", "class", "style"}, true, CS::Text, "textbox", {}, false, {"value"}, {"focus"}, {"input", "change"}),
-        makeSpec("TextEditor", {"label", "value", "placeholder", "rows", "height", "disabled", "id", "class", "style"}, true, CS::Text, "textbox", {}, false, {"value"}, {"focus"}, {"input", "change"}),
+        makeSpec("TextEditor", {"label", "value", "rows", "height", "disabled", "id", "class", "style"}, true, CS::Text, "textbox", {}, false, {"value"}, {"focus"}, {"input", "change"}),
         makeSpec("ColorPicker", {"label", "value", "color", "disabled", "id", "class", "style"}, true, CS::Color, "button", {}, false, {"value"}, {}, {"change"}),
         makeSpec("DatePicker", {"label", "value", "min", "max", "disabled", "id", "class", "style"}, true, CS::Date, "textbox", {}, false, {"value"}, {}, {"change"}),
-        makeSpec("MultiDatePicker", {"label", "values", "disabled", "id", "class", "style"}, true, CS::MultiDate, "listbox", {}, false, {"values"}, {}, {"change"}),
+        makeSpec("MultiDatePicker", {"label", "values", "min", "max", "disabled", "id", "class", "style"}, true, CS::MultiDate, "listbox", {}, false, {"values"}, {}, {"change"}),
 
         // Indicators, Feedback & Plots
         makeSpec("ProgressBar", {"value", "total", "overlay", "indeterminate", "id", "class", "style"}, false, CS::Numeric, "progressbar"),
         makeSpec("ProgressView", {"value", "total", "label", "indeterminate", "id", "class", "style"}, false, CS::Numeric, "progressbar"),
         makeSpec("Gauge", {"value", "min", "max", "label", "id", "class", "style"}, false, CS::Numeric, "meter"),
         makeSpec("Spinner", {"label", "radius", "id", "class", "style"}, false, CS::None, "progressbar"),
-        makeSpec("BusyIndicator", {"running", "label", "id", "class", "style"}, false, CS::None, "progressbar"),
+        makeSpec("BusyIndicator", {"running", "label", "radius", "id", "class", "style"}, false, CS::None, "progressbar"),
         makeSpec("PlotLines", {"label", "values", "min", "max", "overlay", "height", "id", "class", "style"}, false, CS::None, "img"),
         makeSpec("PlotHistogram", {"label", "values", "min", "max", "overlay", "height", "id", "class", "style"}, false, CS::None, "img"),
         makeSpec("Sparkline", {"values", "color", "height", "id", "class", "style"}, false, CS::None, "img"),
@@ -171,9 +174,9 @@ void FyreElementRegistry::registerBuiltInElements() {
         makeSpec("Image", {"src", "alt", "width", "height", "id", "class", "style"}, false, CS::None, "img", {}, true),
         makeSpec("AsyncImage", {"src", "url", "alt", "width", "height", "id", "class", "style"}, false, CS::None, "img", {"phase.empty", "phase.success", "phase.failure"}, true),
         makeSpec("FontFace", {"family", "src", "weight", "fontStyle", "display", "id"}, false, CS::None, "none", {}, false, {}, {}, {"load", "error"}),
-        makeSpec("AnimatedBox", {"duration", "easing", "scale", "offsetX", "offsetY", "id", "class", "style"}, false, CS::None, "group"),
-        makeSpec("PhaseAnimator", {"phases", "duration", "trigger", "id", "class", "style"}, false, CS::None, "group"),
-        makeSpec("KeyframeAnimator", {"duration", "repeating", "id", "class", "style"}, false, CS::None, "group"),
+        makeSpec("AnimatedBox", {"duration", "easing", "scale", "offsetX", "offsetY", "repeating", "id", "class", "style"}, false, CS::None, "group"),
+        makeSpec("PhaseAnimator", {"phases", "duration", "easing", "offsetX", "offsetY", "scale", "repeating", "id", "class", "style"}, false, CS::None, "group"),
+        makeSpec("KeyframeAnimator", {"duration", "easing", "offsetX", "offsetY", "scale", "repeating", "id", "class", "style"}, false, CS::None, "group"),
     };
 
     std::lock_guard lock(m_mutex);
@@ -203,13 +206,23 @@ bool FyreElementRegistry::registerView(
         }
         return false;
     }
+    if (isReservedEnvelopeTag(tagName)) {
+        if (m_diag != nullptr) {
+            m_diag->emit(
+                DiagnosticSeverity::Warning,
+                DiagnosticCategory::Tag,
+                diag_code::kTagReservedEnvelope,
+                "Rejected reserved lowercase VML Core envelope tag '" + tagName + "'");
+        }
+        return false;
+    }
     if (!isValidDialectTagName(tagName)) {
         if (m_diag != nullptr) {
             m_diag->emit(
                 DiagnosticSeverity::Warning,
                 DiagnosticCategory::Tag,
                 diag_code::kTagSlotOrReserved,
-                "Rejected invalid or reserved lowercase envelope tag '" + tagName + "'");
+                "Rejected invalid dialect tag name '" + tagName + "'");
         }
         return false;
     }
@@ -448,9 +461,9 @@ std::shared_ptr<const std::unordered_set<std::string>> FyreElementRegistry::cust
 bridge::DialectManifest FyreElementRegistry::buildDialectManifest() const {
     std::lock_guard lock(m_mutex);
     bridge::DialectManifest manifest;
-    manifest.dialect = std::string(bridge::kDialectName);
-    manifest.contentType = std::string(bridge::kVmlMediaType);
-    manifest.vssMediaType = std::string(bridge::kVssMediaType);
+    manifest.dialect = std::string(kDialectName);
+    manifest.contentType = std::string(kVmlMediaType);
+    manifest.vssMediaType = std::string(kVssMediaType);
 
     manifest.elements.reserve(m_elementOrder.size());
     for (const auto& tag : m_elementOrder) {

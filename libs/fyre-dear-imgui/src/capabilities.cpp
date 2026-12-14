@@ -1,11 +1,37 @@
 #include "fyre/imgui/capabilities.hpp"
 
+#include "fyre/bridge/url_sanitizer.hpp"
 #include "fyre/imgui/json_utils.hpp"
 #include "imgui.h"
 
 #include <filesystem>
 
 namespace fyre::imgui {
+
+namespace {
+
+[[nodiscard]] std::string extractBasename(std::string_view pathOrUri) {
+    const size_t q = pathOrUri.find_first_of("?#");
+    const std::string_view clean = (q == std::string_view::npos) ? pathOrUri : pathOrUri.substr(0, q);
+    const size_t slash = clean.find_last_of("/\\");
+    if (slash == std::string_view::npos) {
+        return std::string(clean);
+    }
+    const std::string_view base = clean.substr(slash + 1u);
+    return base.empty() ? std::string("file") : std::string(base);
+}
+
+[[nodiscard]] bool isAllowedHapticStyle(std::string_view style) noexcept {
+    return style == "light"
+        || style == "medium"
+        || style == "heavy"
+        || style == "selection"
+        || style == "success"
+        || style == "warning"
+        || style == "error";
+}
+
+} // namespace
 
 // ============================================================================
 // ImGuiClipboardCapability (`fyre.clipboard`)
@@ -58,21 +84,20 @@ std::string ImGuiClipboardCapability::invoke(std::string_view method, std::strin
         return serializeJson(JsonValue{std::move(obj)}).value_or("{\"text\":\"\"}");
     }
     if (method == "write" || method == "writeString") {
-        std::string text;
-        if (!payloadJson.empty()) {
-            const auto parsed = parseJson(payloadJson);
-            if (!parsed.has_value()) {
-                return "{\"error\":\"Invalid JSON payload for fyre.clipboard.write\"}";
-            }
-            if (const auto* s = parsed->asString()) {
-                text = *s;
-            } else if (const auto* f = parsed->field("text"); f != nullptr && f->asString() != nullptr) {
-                text = *f->asString();
-            } else if (const auto* v = parsed->field("value"); v != nullptr && v->asString() != nullptr) {
-                text = *v->asString();
-            }
+        const auto parsed = parseJson(payloadJson);
+        if (!parsed.has_value()) {
+            return "{\"error\":\"Invalid JSON payload for fyre.clipboard.write\"}";
         }
-        writeString(text);
+        std::optional<std::string> text;
+        if (const auto* f = parsed->field("text"); f != nullptr && f->asString() != nullptr) {
+            text = *f->asString();
+        } else if (method == "writeString" && parsed->asString() != nullptr) {
+            text = *parsed->asString();
+        }
+        if (!text.has_value()) {
+            return "{\"error\":\"Missing required string field 'text' for fyre.clipboard.write\"}";
+        }
+        writeString(*text);
         return "{\"ok\":true}";
     }
     return std::string("{\"error\":\"Unknown fyre.clipboard method\",\"method\":")
@@ -137,18 +162,19 @@ std::vector<std::string> ImGuiFilePickerCapability::lastSelectedPaths() const {
 }
 
 std::string ImGuiFilePickerCapability::invoke(std::string_view method, std::string_view payloadJson) {
+    if (method == "list" || method == "listDirectory" || method == "readdir" || method == "scan") {
+        return std::string("{\"error\":\"Forbidden fyre.filePicker method: arbitrary directory listing is disabled\",\"method\":")
+            + escapeJsonString(method) + "}";
+    }
     if (method == "pick" || method == "pickFiles") {
         FilePickerRequest req;
         if (!payloadJson.empty()) {
             const auto parsed = parseJson(payloadJson);
-            if (!parsed.has_value()) {
+            if (!parsed.has_value() || !parsed->isObject()) {
                 return "{\"error\":\"Invalid JSON payload for fyre.filePicker.pick\"}";
             }
             if (const auto* mult = parsed->field("multiple"); mult != nullptr && mult->asBool().has_value()) {
                 req.multiple = *mult->asBool();
-            }
-            if (const auto* dir = parsed->field("directory"); dir != nullptr && dir->asString() != nullptr) {
-                req.initialDirectory = *dir->asString();
             }
             if (const auto* acc = parsed->field("accept"); acc != nullptr && acc->asArray() != nullptr) {
                 for (const auto& item : *acc->asArray()) {
@@ -160,33 +186,17 @@ std::string ImGuiFilePickerCapability::invoke(std::string_view method, std::stri
         }
         const auto files = pickFiles(req);
         JsonValue::Array arr;
+        arr.reserve(files.size());
         for (const auto& f : files) {
-            arr.emplace_back(f);
+            JsonValue::Object entry;
+            entry["name"] = extractBasename(f);
+            entry["uri"] = f;
+            arr.emplace_back(std::move(entry));
         }
         JsonValue::Object obj;
         obj["files"] = std::move(arr);
-        return serializeJson(JsonValue{std::move(obj)}).value_or("{\"files\":[]}");
-    }
-    if (method == "list") {
-        std::string dir = ".";
-        if (!payloadJson.empty()) {
-            if (const auto parsed = parseJson(payloadJson); parsed.has_value()) {
-                if (const auto* d = parsed->field("directory"); d != nullptr && d->asString() != nullptr && !d->asString()->empty()) {
-                    dir = *d->asString();
-                }
-            }
-        }
-        JsonValue::Array entries;
-        std::error_code ec;
-        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-            if (entries.size() >= 128) {
-                break;
-            }
-            entries.emplace_back(entry.path().filename().string());
-        }
-        JsonValue::Object obj;
-        obj["entries"] = std::move(entries);
-        return serializeJson(JsonValue{std::move(obj)}).value_or("{\"entries\":[]}");
+        obj["cancelled"] = files.empty();
+        return serializeJson(JsonValue{std::move(obj)}).value_or("{\"files\":[],\"cancelled\":true}");
     }
     return std::string("{\"error\":\"Unknown fyre.filePicker method\",\"method\":")
         + escapeJsonString(method) + "}";
@@ -205,13 +215,22 @@ void ImGuiShareCapability::setAdapter(ShareAdapterFn adapter) {
 }
 
 bool ImGuiShareCapability::share(const SharePayload& payload) {
+    SharePayload sanitizedPayload = payload;
+    if (!sanitizedPayload.url.empty()) {
+        const auto safeUrl = bridge::sanitizeUrl(sanitizedPayload.url, bridge::UrlContext::Share);
+        if (!safeUrl.has_value()) {
+            return false;
+        }
+        sanitizedPayload.url = *safeUrl;
+    }
+
     ShareAdapterFn adapterCopy;
     {
         std::lock_guard lock(m_mutex);
-        m_lastShared = payload;
+        m_lastShared = sanitizedPayload;
         adapterCopy = m_adapter;
     }
-    return adapterCopy ? adapterCopy(payload) : true;
+    return adapterCopy ? adapterCopy(sanitizedPayload) : true;
 }
 
 std::optional<SharePayload> ImGuiShareCapability::lastSharedPayload() const {
@@ -227,7 +246,7 @@ std::string ImGuiShareCapability::invoke(std::string_view method, std::string_vi
     SharePayload payload;
     if (!payloadJson.empty()) {
         const auto parsed = parseJson(payloadJson);
-        if (!parsed.has_value()) {
+        if (!parsed.has_value() || !parsed->isObject()) {
             return "{\"error\":\"Invalid JSON payload for fyre.share\"}";
         }
         if (const auto* t = parsed->field("title"); t != nullptr && t->asString() != nullptr) {
@@ -240,10 +259,57 @@ std::string ImGuiShareCapability::invoke(std::string_view method, std::string_vi
             payload.url = *u->asString();
         }
     }
+
+    if (!payload.url.empty()) {
+        const auto safeUrl = bridge::sanitizeUrl(payload.url, bridge::UrlContext::Share);
+        if (!safeUrl.has_value()) {
+            return "{\"error\":\"Rejected disallowed URL scheme for fyre.share (only http/https permitted)\"}";
+        }
+        payload.url = *safeUrl;
+    }
+
     const bool ok = share(payload);
     JsonValue::Object obj;
     obj["shared"] = ok;
-    return serializeJson(JsonValue{std::move(obj)}).value_or("{\"shared\":false}");
+    obj["cancelled"] = !ok;
+    return serializeJson(JsonValue{std::move(obj)}).value_or("{\"shared\":false,\"cancelled\":true}");
+}
+
+// ============================================================================
+// ImGuiHapticsCapability (`fyre.haptics`)
+// ============================================================================
+
+ImGuiHapticsCapability::ImGuiHapticsCapability(TriggerAdapterFn adapter)
+    : m_adapter(std::move(adapter)) {}
+
+void ImGuiHapticsCapability::setAdapter(TriggerAdapterFn adapter) {
+    std::lock_guard lock(m_mutex);
+    m_adapter = std::move(adapter);
+}
+
+std::string ImGuiHapticsCapability::invoke(std::string_view method, std::string_view payloadJson) {
+    if (method != "trigger") {
+        return std::string("{\"error\":\"Unknown fyre.haptics method\",\"method\":")
+            + escapeJsonString(method) + "}";
+    }
+    const auto parsed = parseJson(payloadJson);
+    if (!parsed.has_value() || !parsed->isObject()) {
+        return "{\"error\":\"Invalid JSON payload for fyre.haptics.trigger\"}";
+    }
+    const auto* styleVal = parsed->field("style");
+    if (styleVal == nullptr || styleVal->asString() == nullptr || !isAllowedHapticStyle(*styleVal->asString())) {
+        return "{\"error\":\"Invalid or missing 'style' for fyre.haptics.trigger\"}";
+    }
+
+    TriggerAdapterFn adapterCopy;
+    {
+        std::lock_guard lock(m_mutex);
+        adapterCopy = m_adapter;
+    }
+    const bool ok = adapterCopy ? adapterCopy(*styleVal->asString()) : false;
+    JsonValue::Object obj;
+    obj["ok"] = ok;
+    return serializeJson(JsonValue{std::move(obj)}).value_or("{\"ok\":false}");
 }
 
 } // namespace fyre::imgui

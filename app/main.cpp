@@ -162,8 +162,13 @@ int runHeadless(const CliOptions& cli, fyre::showcase::ShowcaseController& contr
                   << " (" << rasterizer.countNonBackgroundPixels(clearCol) << " active pixels).\n";
     }
 
+    // Tear down all texture callbacks and shutdown engine BEFORE stack-local `rasterizer` dies!
     controller.engine().imageLoader().clearCache();
+    controller.engine().imageLoader().flushPendingTextureDestroys();
+    controller.setTextureUploader({});
+    controller.setTextureDestroyer({});
     controller.engine().fontRegistry().resetUiFonts();
+    controller.shutdown();
     ImGui::DestroyContext(ctx);
     return rc;
 }
@@ -290,6 +295,9 @@ int runInteractiveWindow(const CliOptions& cli, fyre::showcase::ShowcaseControll
         glBindTexture(GL_TEXTURE_2D, tex);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        // Reset unpack state cleanly (ImGui/OpenGL3 backends may leave GL_UNPACK_ROW_LENGTH non-zero!)
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, img.width, img.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, img.rgbaPixels.data());
         glBindTexture(GL_TEXTURE_2D, 0);
         {
@@ -380,6 +388,7 @@ int runInteractiveWindow(const CliOptions& cli, fyre::showcase::ShowcaseControll
 
         // Flush queued SFNT fonts & evicted GL textures cleanly BEFORE ImGui::NewFrame()!
         (void)controller.engine().flushPendingFonts();
+        controller.engine().imageLoader().flushPendingTextureDestroys();
         flushPendingGlDeletes();
 
         ImGui_ImplOpenGL3_NewFrame();
@@ -398,7 +407,11 @@ int runInteractiveWindow(const CliOptions& cli, fyre::showcase::ShowcaseControll
         SDL_GL_SwapWindow(window);
     }
 
+    // Quiesce callbacks and destroy GPU textures strictly BEFORE stack locals (`texMutex`, `liveTextures`, etc.) die!
     controller.engine().imageLoader().clearCache();
+    controller.engine().imageLoader().flushPendingTextureDestroys();
+    controller.setTextureUploader({});
+    controller.setTextureDestroyer({});
     flushPendingGlDeletes();
     {
         std::vector<GLuint> remaining;
@@ -412,6 +425,7 @@ int runInteractiveWindow(const CliOptions& cli, fyre::showcase::ShowcaseControll
         }
     }
     controller.engine().fontRegistry().resetUiFonts();
+    controller.shutdown();
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplSDL2_Shutdown();
     ImGui::DestroyContext();

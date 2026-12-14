@@ -65,7 +65,7 @@ struct JsonValue {
 // Strict UTF-8 JSON parser rejecting NaN/Infinity, control chars, trailing bytes, depth > 64.
 [[nodiscard]] std::optional<JsonValue> parseJson(std::string_view input);
 
-// Strict validation helper used for CustomEvent / AttributeMutation detail_json (FYRE-EVT-001).
+// Strict validation helper used for CustomEvent detail_json (FYRE-EVT-001).
 [[nodiscard]] bool validateStrictJson(std::string_view input);
 
 // Compact deterministic JSON serializer (returns std::nullopt if any number is non-finite).

@@ -12,8 +12,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 1. Create Layer-1 crane-mock host & Layer-2 FyreEngine (ZERO Layer-3 privacy linkage!)
-    auto host = std::make_shared<fyre::bridge::LocalVmlMockHost>(fyre::bridge::kDialectName);
+    // 1. Create Layer-1 crane-mock v0.3.0 host & Layer-2 FyreEngine (ZERO Layer-3 privacy linkage!)
+    auto host = std::make_shared<fyre::bridge::LocalVmlMockHost>(fyre::imgui::kDialectName);
     fyre::imgui::FyreEngine engine(host);
 
     // 2. Register a custom PascalCase element & custom modifier BEFORE engine.start()
@@ -30,7 +30,7 @@ int main(int argc, char** argv) {
         return true;
     });
 
-    // 3. Register a VML 2.0 + VSS 1.0 starter route
+    // 3. Register a VML 2.1 + VSS 1.1 starter route
     const std::string starterVml =
         "<!doctype dear-imgui+vml>\n"
         "<vml>\n"
@@ -96,8 +96,12 @@ int main(int argc, char** argv) {
               << ", elements=" << (manifest ? manifest->elements.size() : 0)
               << ", pixels=" << rasterizer.countNonBackgroundPixels() << "\n";
 
+    // Clear all callbacks & shutdown engine BEFORE stack-local `rasterizer` goes out of scope!
     engine.imageLoader().clearCache();
+    engine.imageLoader().flushPendingTextureDestroys();
+    engine.imageLoader().setTextureDestroyer({});
     engine.fontRegistry().resetUiFonts();
+    engine.shutdown();
     ImGui::DestroyContext(ctx);
     return 0;
 }
