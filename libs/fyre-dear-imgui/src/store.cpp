@@ -242,6 +242,7 @@ bool FyreNodeStore::applyCommit(
                 outNeedsResync = true;
                 return false;
             }
+            ++m_documentGeneration;
             break;
 
         case bridge::RenderOpTag::InsertSubtree:
@@ -346,6 +347,7 @@ void FyreNodeStore::clear(bridge::GeometrySnapshot* geometry) {
     m_nodes.clear();
     m_rootId.reset();
     m_focusedNodeId.reset();
+    ++m_documentGeneration;
     if (geometry != nullptr) {
         geometry->reset();
     }

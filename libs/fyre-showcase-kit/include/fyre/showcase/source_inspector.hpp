@@ -6,6 +6,8 @@
 #include <string>
 #include <string_view>
 
+struct ImFont;
+
 namespace fyre::showcase {
 
 // Live 3-Tab Syntax-Highlighted Source Inspector (VML | dear-imgui.vss | tokens.vss) + Copy Button
@@ -24,16 +26,23 @@ public:
     void setActiveTab(Tab tab) noexcept { m_activeTab = tab; }
     [[nodiscard]] Tab activeTab() const noexcept { return m_activeTab; }
 
+    void setWrapLines(bool wrap) noexcept { m_wrapLines = wrap; }
+    [[nodiscard]] bool wrapLines() const noexcept { return m_wrapLines; }
+
     void setSources(std::string vml, std::string dialectVss, std::string tokensVss);
     [[nodiscard]] const std::string& currentTabSource() const noexcept;
 
-    void render(const std::shared_ptr<imgui::ImGuiClipboardCapability>& clipboard);
+    void render(
+        const std::shared_ptr<imgui::ImGuiClipboardCapability>& clipboard,
+        ImFont* monoFont = nullptr,
+        bool darkMode = true);
 
 private:
-    void renderHighlightedVml(std::string_view text) const;
-    void renderHighlightedVss(std::string_view text) const;
+    void renderHighlightedVml(std::string_view text, bool darkMode) const;
+    void renderHighlightedVss(std::string_view text, bool darkMode) const;
 
     bool m_visible = false;
+    bool m_wrapLines = false;
     Tab m_activeTab = Tab::Vml;
     std::string m_vml;
     std::string m_dialectVss;

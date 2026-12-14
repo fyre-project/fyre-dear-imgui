@@ -11,6 +11,7 @@
 #include "fyre/imgui/style_parser.hpp"
 #include "imgui.h"
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -39,6 +40,7 @@ struct RenderContext {
     FyreImageLoader* imageLoader = nullptr;
     bridge::GeometrySnapshot* geometry = nullptr;
     TextureUploadFn textureUploader;
+    UiFontSet uiFonts{};
 
     const std::unordered_map<bridge::NodeId, FyreNode>* activeNodes = nullptr;
     bool isFrozenSnapshot = false;
@@ -46,9 +48,12 @@ struct RenderContext {
     bool reducedMotion = false;
     bool darkMode = true;
     float timeSeconds = 0.0f;
+    float deltaSeconds = 1.0f / 60.0f;
     int64_t nextZOrder = 1;
     LifecycleContextValues lifecycleValues;
 
+    // Zero-copy pointer to frozen registry modifiers (fallback map populated only if registry isn't frozen)
+    const std::unordered_map<std::string, std::vector<CustomModifierEntry>>* customModifiersPtr = nullptr;
     std::unordered_map<std::string, std::vector<CustomModifierEntry>> customModifiers;
     uint64_t modifierGeneration = 1;
     std::optional<bridge::NodeId> pendingProgrammaticFocus;
@@ -71,6 +76,24 @@ struct RenderContext {
 
     // Last recorded ARIA snapshot per node for verification & accessibility inspection
     std::unordered_map<bridge::NodeId, AriaMetadata>* ariaSnapshotOut = nullptr;
+};
+
+struct ColorBufferState {
+    std::array<float, 4> rgba = {0.98f, 0.45f, 0.09f, 1.0f};
+    std::string lastSyncedHex;
+};
+
+struct TabBarState {
+    std::string activeValue;
+    std::string lastControlledValue;
+    bool initialized = false;
+};
+
+struct DatePickerPopupState {
+    int viewYear = 2026;
+    int viewMonth = 12; // 1..12
+    bool initialized = false;
+    std::string validationError;
 };
 
 // Immediate-Mode Tree-Walk Renderer for Dear ImGui (SPEC.md §5–§10)
@@ -105,6 +128,17 @@ public:
     void renderNode(const FyreNode& node, RenderContext& ctx);
 
 private:
+    struct CachedLifecycleState {
+        bool valid = false;
+        bridge::LifecycleKind kind = bridge::LifecycleKind::Launch;
+        std::string url;
+        uint64_t storeVersion = 0;
+        ResolvedLifecycleTemplate resolved;
+        FyreNodeStore parsedStore;
+        bool hasParsedStore = false;
+    };
+
+    void prunePerDocumentState();
     void renderBuiltInElement(const FyreNode& node, const ResolvedImGuiStyle& style, RenderContext& ctx);
     void renderLifecycleOverlay(FyreTabSession& session, RenderContext& ctx);
     void renderPendingDialog(FyreTabSession& session);
@@ -112,6 +146,7 @@ private:
     void renderModalPresentations(FyreTabSession& session);
 
     const ResolvedImGuiStyle& resolveNodeStyle(const FyreNode& node, RenderContext& ctx);
+    float estimateChildWidth(const FyreNode& child, const RenderContext& ctx) const;
     void recordGeometryAndInteractions(
         const FyreNode& node,
         const ResolvedImGuiStyle& style,
@@ -121,11 +156,20 @@ private:
     TextureUploadFn m_textureUploader;
     float m_elapsedSeconds = 0.0f;
     uint64_t m_lastAppliedFocusGen = 0;
+    uint64_t m_lastDocumentGeneration = 0;
     std::unordered_set<bridge::NodeId> m_hoveredNodes;
     std::optional<bridge::NodeId> m_lastFocusedNode;
     std::unordered_map<bridge::NodeId, std::string> m_textBuffers;
+    std::unordered_map<bridge::NodeId, std::string> m_searchBuffers;
+    std::unordered_map<bridge::NodeId, ColorBufferState> m_colorBuffers;
+    std::unordered_map<bridge::NodeId, TabBarState> m_tabStates;
+    std::unordered_map<bridge::NodeId, DatePickerPopupState> m_datePopupStates;
+    std::unordered_map<bridge::NodeId, float> m_toggleAnim;
+    std::unordered_map<bridge::NodeId, float> m_lastNodeWidths;
     std::unordered_map<bridge::NodeId, AriaMetadata> m_lastAriaMetadata;
     std::unordered_map<std::string, std::string> m_radioGroupSelection;
+    std::unordered_map<uint64_t, std::string> m_promptBuffers;
+    CachedLifecycleState m_cachedLifecycle;
 };
 
 } // namespace fyre::imgui

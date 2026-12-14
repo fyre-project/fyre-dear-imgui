@@ -22,12 +22,32 @@ const std::string& SourceInspector::currentTabSource() const noexcept {
     return m_vml;
 }
 
-void SourceInspector::renderHighlightedVml(std::string_view text) const {
-    const ImVec4 colTag(0.98f, 0.56f, 0.24f, 1.0f);
-    const ImVec4 colAttr(0.45f, 0.80f, 0.98f, 1.0f);
-    const ImVec4 colStr(0.54f, 0.88f, 0.56f, 1.0f);
-    const ImVec4 colPunct(0.58f, 0.64f, 0.74f, 1.0f);
-    const ImVec4 colText(0.92f, 0.94f, 0.98f, 1.0f);
+void SourceInspector::renderHighlightedVml(std::string_view text, bool darkMode) const {
+    const ImVec4 colLineNum = darkMode ? ImVec4(0.45f, 0.52f, 0.64f, 1.0f) : ImVec4(0.46f, 0.52f, 0.60f, 1.0f);
+    const ImVec4 colTag = darkMode ? ImVec4(0.98f, 0.56f, 0.24f, 1.0f) : ImVec4(0.76f, 0.28f, 0.04f, 1.0f);
+    const ImVec4 colAttr = darkMode ? ImVec4(0.45f, 0.80f, 0.98f, 1.0f) : ImVec4(0.05f, 0.42f, 0.68f, 1.0f);
+    const ImVec4 colStr = darkMode ? ImVec4(0.54f, 0.88f, 0.56f, 1.0f) : ImVec4(0.08f, 0.50f, 0.22f, 1.0f);
+    const ImVec4 colPunct = darkMode ? ImVec4(0.60f, 0.67f, 0.78f, 1.0f) : ImVec4(0.38f, 0.44f, 0.54f, 1.0f);
+    const ImVec4 colText = darkMode ? ImVec4(0.92f, 0.94f, 0.98f, 1.0f) : ImVec4(0.10f, 0.14f, 0.22f, 1.0f);
+
+    if (m_wrapLines) {
+        size_t lineStart = 0;
+        int lineNum = 1;
+        while (lineStart <= text.size()) {
+            const size_t nl = text.find('\n', lineStart);
+            const std::string_view line = (nl == std::string_view::npos)
+                ? text.substr(lineStart)
+                : text.substr(lineStart, nl - lineStart);
+            ImGui::TextColored(colLineNum, "%3d ", lineNum++);
+            ImGui::SameLine(0.0f, 0.0f);
+            ImGui::PushStyleColor(ImGuiCol_Text, colText);
+            ImGui::TextWrapped("%.*s", static_cast<int>(line.size()), line.data());
+            ImGui::PopStyleColor();
+            if (nl == std::string_view::npos) break;
+            lineStart = nl + 1;
+        }
+        return;
+    }
 
     size_t lineStart = 0;
     int lineNum = 1;
@@ -37,7 +57,7 @@ void SourceInspector::renderHighlightedVml(std::string_view text) const {
             ? text.substr(lineStart)
             : text.substr(lineStart, nl - lineStart);
 
-        ImGui::TextColored(ImVec4(0.42f, 0.48f, 0.58f, 1.0f), "%3d ", lineNum++);
+        ImGui::TextColored(colLineNum, "%3d ", lineNum++);
         size_t pos = 0;
         bool inTag = false;
         while (pos < line.size()) {
@@ -60,7 +80,6 @@ void SourceInspector::renderHighlightedVml(std::string_view text) const {
                 }
                 inTag = true;
                 pos = lt;
-                // Emit '<' or '</' or '<!'
                 size_t pLen = 1;
                 if (pos + 1 < line.size() && (line[pos + 1] == '/' || line[pos + 1] == '!')) {
                     pLen = 2;
@@ -69,7 +88,6 @@ void SourceInspector::renderHighlightedVml(std::string_view text) const {
                 ImGui::TextUnformatted(line.data() + pos, line.data() + pos + pLen);
                 ImGui::PopStyleColor();
                 pos += pLen;
-                // Emit tag name
                 const size_t nameStart = pos;
                 while (pos < line.size() && line[pos] != ' ' && line[pos] != '>' && line[pos] != '/') {
                     ++pos;
@@ -122,12 +140,13 @@ void SourceInspector::renderHighlightedVml(std::string_view text) const {
     }
 }
 
-void SourceInspector::renderHighlightedVss(std::string_view text) const {
-    const ImVec4 colComment(0.45f, 0.54f, 0.64f, 1.0f);
-    const ImVec4 colAtRule(0.76f, 0.56f, 0.98f, 1.0f);
-    const ImVec4 colProp(0.45f, 0.82f, 0.98f, 1.0f);
-    const ImVec4 colAccent(0.98f, 0.56f, 0.24f, 1.0f);
-    const ImVec4 colDefault(0.90f, 0.93f, 0.97f, 1.0f);
+void SourceInspector::renderHighlightedVss(std::string_view text, bool darkMode) const {
+    const ImVec4 colLineNum = darkMode ? ImVec4(0.45f, 0.52f, 0.64f, 1.0f) : ImVec4(0.46f, 0.52f, 0.60f, 1.0f);
+    const ImVec4 colComment = darkMode ? ImVec4(0.48f, 0.57f, 0.68f, 1.0f) : ImVec4(0.42f, 0.48f, 0.56f, 1.0f);
+    const ImVec4 colAtRule = darkMode ? ImVec4(0.76f, 0.56f, 0.98f, 1.0f) : ImVec4(0.48f, 0.18f, 0.78f, 1.0f);
+    const ImVec4 colProp = darkMode ? ImVec4(0.45f, 0.82f, 0.98f, 1.0f) : ImVec4(0.05f, 0.42f, 0.68f, 1.0f);
+    const ImVec4 colAccent = darkMode ? ImVec4(0.98f, 0.56f, 0.24f, 1.0f) : ImVec4(0.76f, 0.28f, 0.04f, 1.0f);
+    const ImVec4 colDefault = darkMode ? ImVec4(0.90f, 0.93f, 0.97f, 1.0f) : ImVec4(0.10f, 0.14f, 0.22f, 1.0f);
 
     size_t lineStart = 0;
     int lineNum = 1;
@@ -137,7 +156,7 @@ void SourceInspector::renderHighlightedVss(std::string_view text) const {
             ? text.substr(lineStart)
             : text.substr(lineStart, nl - lineStart);
 
-        ImGui::TextColored(ImVec4(0.42f, 0.48f, 0.58f, 1.0f), "%3d ", lineNum++);
+        ImGui::TextColored(colLineNum, "%3d ", lineNum++);
         ImGui::SameLine(0.0f, 0.0f);
 
         std::string_view trimmed = line;
@@ -150,7 +169,11 @@ void SourceInspector::renderHighlightedVss(std::string_view text) const {
         else if (trimmed.find('{') != std::string_view::npos) col = colAccent;
 
         ImGui::PushStyleColor(ImGuiCol_Text, col);
-        ImGui::TextUnformatted(line.data(), line.data() + line.size());
+        if (m_wrapLines) {
+            ImGui::TextWrapped("%.*s", static_cast<int>(line.size()), line.data());
+        } else {
+            ImGui::TextUnformatted(line.data(), line.data() + line.size());
+        }
         ImGui::PopStyleColor();
 
         if (nl == std::string_view::npos) {
@@ -160,7 +183,10 @@ void SourceInspector::renderHighlightedVss(std::string_view text) const {
     }
 }
 
-void SourceInspector::render(const std::shared_ptr<imgui::ImGuiClipboardCapability>& clipboard) {
+void SourceInspector::render(
+    const std::shared_ptr<imgui::ImGuiClipboardCapability>& clipboard,
+    ImFont* monoFont,
+    bool darkMode) {
     if (!m_visible) {
         return;
     }
@@ -170,8 +196,13 @@ void SourceInspector::render(const std::shared_ptr<imgui::ImGuiClipboardCapabili
     }
 
     ImGui::BeginGroup();
-    ImGui::TextColored(ImVec4(0.98f, 0.52f, 0.18f, 1.0f), "Source Inspector");
-    ImGui::SameLine();
+    const float availW = ImGui::GetContentRegionAvail().x;
+    ImGui::TextColored(
+        darkMode ? ImVec4(0.98f, 0.52f, 0.18f, 1.0f) : ImVec4(0.82f, 0.32f, 0.05f, 1.0f),
+        "Source Inspector");
+    if (availW >= 280.0f) {
+        ImGui::SameLine();
+    }
     if (ImGui::SmallButton(m_copiedToastTimer > 0.0f ? "Copied!" : "Copy")) {
         if (clipboard) {
             clipboard->writeString(currentTabSource());
@@ -181,31 +212,44 @@ void SourceInspector::render(const std::shared_ptr<imgui::ImGuiClipboardCapabili
         m_copiedToastTimer = 1.6f;
     }
     ImGui::SameLine();
+    if (ImGui::SmallButton(m_wrapLines ? "No Wrap" : "Wrap")) {
+        m_wrapLines = !m_wrapLines;
+    }
+    ImGui::SameLine();
     if (ImGui::SmallButton("Close")) {
         m_visible = false;
     }
 
+    const ImGuiWindowFlags scrollFlags = m_wrapLines ? ImGuiWindowFlags_None : ImGuiWindowFlags_HorizontalScrollbar;
+    const float codeFontSize = std::max(12.5f, ImGui::GetStyle().FontSizeBase - 2.0f);
+
     if (ImGui::BeginTabBar("##FyreSourceInspectorTabs")) {
         if (ImGui::BeginTabItem("VML")) {
             m_activeTab = Tab::Vml;
-            if (ImGui::BeginChild("##VmlSrcScroll", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar)) {
-                renderHighlightedVml(m_vml);
+            if (ImGui::BeginChild("##VmlSrcScroll", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders, scrollFlags)) {
+                if (monoFont != nullptr) ImGui::PushFont(monoFont, codeFontSize);
+                renderHighlightedVml(m_vml, darkMode);
+                if (monoFont != nullptr) ImGui::PopFont();
             }
             ImGui::EndChild();
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("dear-imgui.vss")) {
             m_activeTab = Tab::DialectVss;
-            if (ImGui::BeginChild("##DialectVssScroll", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar)) {
-                renderHighlightedVss(m_dialectVss);
+            if (ImGui::BeginChild("##DialectVssScroll", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders, scrollFlags)) {
+                if (monoFont != nullptr) ImGui::PushFont(monoFont, codeFontSize);
+                renderHighlightedVss(m_dialectVss, darkMode);
+                if (monoFont != nullptr) ImGui::PopFont();
             }
             ImGui::EndChild();
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("tokens.vss")) {
             m_activeTab = Tab::TokensVss;
-            if (ImGui::BeginChild("##TokensVssScroll", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar)) {
-                renderHighlightedVss(m_tokensVss);
+            if (ImGui::BeginChild("##TokensVssScroll", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders, scrollFlags)) {
+                if (monoFont != nullptr) ImGui::PushFont(monoFont, codeFontSize);
+                renderHighlightedVss(m_tokensVss, darkMode);
+                if (monoFont != nullptr) ImGui::PopFont();
             }
             ImGui::EndChild();
             ImGui::EndTabItem();

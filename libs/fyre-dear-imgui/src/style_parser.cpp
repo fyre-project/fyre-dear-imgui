@@ -1009,7 +1009,9 @@ bool ImGuiModifierParser::applyBuiltInModifier(
         return true;
     }
     if (name == "id") {
-        return args.size() == 1;
+        if (args.size() != 1 || args[0].raw.empty()) return false;
+        if (!validateOnly) style.explicitId = args[0].raw;
+        return true;
     }
 
     // Text-specific (VSS §11)

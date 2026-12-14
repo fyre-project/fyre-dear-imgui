@@ -3,6 +3,7 @@
 #include "fyre/bridge/types.hpp"
 #include "fyre/imgui/diagnostics.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -69,6 +70,7 @@ public:
     // Clear Tier 1 live session templates (leaves Tier 2 disk cache & Tier 3 bundled intact).
     void clearLiveTemplates();
     void flushToDisk();
+    [[nodiscard]] uint64_t version() const noexcept { return m_version.load(std::memory_order_acquire); }
 
     // Computes deterministic SHA-256 JSON cache filename for an origin.
     [[nodiscard]] std::filesystem::path diskPathForOrigin(std::string_view origin) const;
@@ -82,15 +84,23 @@ private:
 
     using OriginTemplateMap = std::unordered_map<uint8_t, StoredTemplate>;
 
+    struct CachedDiskOrigin {
+        std::filesystem::file_time_type mtime{};
+        uintmax_t fileSize = 0;
+        OriginTemplateMap templates;
+    };
+
     bool persistOriginToDiskLocked(const std::string& origin, const OriginTemplateMap& map) const;
     std::optional<OriginTemplateMap> loadOriginFromDisk(const std::string& origin) const;
     void evictDiskOriginsIfNeededLocked() const;
 
     mutable std::mutex m_mutex;
+    std::atomic<uint64_t> m_version{1};
     std::filesystem::path m_cacheDir;
     FyreDiagnostics* m_diag = nullptr;
 
     std::unordered_map<std::string, OriginTemplateMap> m_tier1Live;
+    mutable std::unordered_map<std::string, CachedDiskOrigin> m_tier2Cache;
     OriginTemplateMap m_tier3Bundled;
 };
 

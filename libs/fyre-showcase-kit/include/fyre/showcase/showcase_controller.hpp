@@ -49,7 +49,10 @@ public:
     void setColorScheme(std::string_view scheme);
     void setScale(double scale);
     void setReducedMotion(bool reduced);
+    void updateViewport(int width, int height, double scale, double refreshHz = 60.0);
     void setTextureUploader(imgui::TextureUploadFn uploader);
+    void setTextureDestroyer(imgui::TextureDestroyFn destroyer);
+    void showToast(std::string message, float durationSeconds = 2.6f);
 
     // Run live 200-op RenderCommit burst telemetry on active tab
     BenchmarkTelemetry runBenchmark200OpBurst();
@@ -68,10 +71,12 @@ public:
     [[nodiscard]] const std::string& currentRoute() const noexcept { return m_currentRoute; }
     [[nodiscard]] int counterValue() const noexcept { return m_counter; }
     [[nodiscard]] const BenchmarkTelemetry& lastBenchmark() const noexcept { return m_lastBenchmark; }
+    [[nodiscard]] const std::string& lastToastMessage() const noexcept { return m_toastMessage; }
 
 private:
     void registerAllRoutesAndStylesheets();
     void handleInteractiveInput(bridge::TabId tabId, const bridge::InputEvent& ev);
+    void handleNavigationObserved(const bridge::NavigationEvent& ev);
     void updateInspectorForRoute(std::string_view routePath);
     void loadBrandLogoIfAvailable();
 
@@ -87,7 +92,13 @@ private:
     bool m_vssAccentAlt = false;
     BenchmarkTelemetry m_lastBenchmark;
 
+    float m_sidebarWidth = 248.0f;
+    float m_canvasSplitWidth = 0.0f;
+    std::string m_toastMessage;
+    float m_toastTimer = 0.0f;
+
     imgui::TextureUploadFn m_textureUploader;
+    imgui::TextureDestroyFn m_textureDestroyer;
     ImTextureID m_brandTextureId = ImTextureID_Invalid;
     std::shared_ptr<imgui::DecodedImage> m_brandImage;
 };

@@ -97,15 +97,11 @@ void FyreTabSession::retryLastNavigation() {
 }
 
 void FyreTabSession::dismissSheet() {
-    if (m_navigation.dismissActiveSheet()) {
-        goBack();
-    }
+    (void)m_navigation.dismissActiveSheet();
 }
 
 void FyreTabSession::dismissFullScreenCover() {
-    if (m_navigation.dismissActiveFullScreenCover()) {
-        goBack();
-    }
+    (void)m_navigation.dismissActiveFullScreenCover();
 }
 
 void FyreTabSession::respondDialog(uint64_t requestId, const bridge::DialogResponse& response) {
@@ -355,8 +351,11 @@ void FyreTabSession::handleRenderCommit(const bridge::RenderCommit& commit) {
 
 void FyreTabSession::handleNavigationEvent(const bridge::NavigationEvent& event) {
     m_navigation.handleNavigationEvent(event, &m_store);
-    m_currentUrl = event.url;
-    m_lifecycleCoverDismissed = false;
+    if (event.presentationHint != bridge::PresentationHint::Sheet
+        && event.presentationHint != bridge::PresentationHint::FullScreenCover) {
+        m_currentUrl = event.url;
+        m_lifecycleCoverDismissed = false;
+    }
 }
 
 void FyreTabSession::handleDialogRequest(const bridge::DialogRequest& request) {
@@ -539,27 +538,31 @@ bridge::Status FyreEngine::createTab(std::string_view initialUrl, bridge::TabId&
     if (st != bridge::Status::Ok) {
         return st;
     }
+    std::shared_ptr<FyreTabSession> created;
     {
         std::lock_guard lock(m_tabsMutex);
-        m_tabs.emplace(tid, std::make_unique<FyreTabSession>(*this, tid, m_host->geometrySnapshot(tid)));
+        created = std::make_shared<FyreTabSession>(*this, tid, m_host->geometrySnapshot(tid));
+        m_tabs.emplace(tid, created);
     }
     outTabId = tid;
-    if (!initialUrl.empty()) {
-        if (auto* tab = tabSession(tid)) {
-            tab->navigate(initialUrl);
-        }
+    if (!initialUrl.empty() && created) {
+        created->navigate(initialUrl);
     }
     return bridge::Status::Ok;
 }
 
 void FyreEngine::closeTab(bridge::TabId tabId) {
     std::vector<uint64_t> pendingToCancel;
+    std::shared_ptr<FyreTabSession> removed;
     {
         std::lock_guard lock(m_tabsMutex);
         if (const auto it = m_tabs.find(tabId); it != m_tabs.end()) {
-            pendingToCancel = it->second->dialogs().cancelAllForTab(tabId);
+            removed = std::move(it->second);
             m_tabs.erase(it);
         }
+    }
+    if (removed) {
+        pendingToCancel = removed->dialogs().cancelAllForTab(tabId);
     }
     // Auto-cancel pending dialogs so Crane JS thread never deadlocks (SPEC.md §9.2)
     if (m_host) {
@@ -568,6 +571,18 @@ void FyreEngine::closeTab(bridge::TabId tabId) {
         }
         m_host->closeTab(tabId);
     }
+}
+
+std::shared_ptr<FyreTabSession> FyreEngine::tabSessionShared(bridge::TabId tabId) noexcept {
+    std::lock_guard lock(m_tabsMutex);
+    const auto it = m_tabs.find(tabId);
+    return it != m_tabs.end() ? it->second : nullptr;
+}
+
+std::shared_ptr<const FyreTabSession> FyreEngine::tabSessionShared(bridge::TabId tabId) const noexcept {
+    std::lock_guard lock(m_tabsMutex);
+    const auto it = m_tabs.find(tabId);
+    return it != m_tabs.end() ? it->second : nullptr;
 }
 
 FyreTabSession* FyreEngine::tabSession(bridge::TabId tabId) noexcept {
@@ -580,6 +595,11 @@ const FyreTabSession* FyreEngine::tabSession(bridge::TabId tabId) const noexcept
     std::lock_guard lock(m_tabsMutex);
     const auto it = m_tabs.find(tabId);
     return it != m_tabs.end() ? it->second.get() : nullptr;
+}
+
+void FyreEngine::setNavigationObserver(NavigationObserverFn observer) {
+    std::lock_guard lock(m_tabsMutex);
+    m_navigationObserver = std::move(observer);
 }
 
 std::vector<bridge::TabId> FyreEngine::openTabIds() const {
@@ -638,7 +658,7 @@ void FyreEngine::setNetworkReachability(const bridge::ReachabilityState& state) 
     // PWA-aware autoReloadOnReconnect (SPEC.md §9.4): ONLY retry Disconnected/Error tabs, NEVER Connected!
     const auto tids = openTabIds();
     for (bridge::TabId tid : tids) {
-        if (auto* tab = tabSession(tid)) {
+        if (auto tab = tabSessionShared(tid)) {
             if (m_reachability.shouldAutoReload(prev, state, tab->connectionState().tag)) {
                 tab->retryLastNavigation();
             }
@@ -651,7 +671,7 @@ bool FyreEngine::openDeepLink(bridge::TabId tabId, std::string_view deepLinkUrl)
     if (!resolved.has_value()) {
         return false;
     }
-    if (auto* tab = tabSession(tabId)) {
+    if (auto tab = tabSessionShared(tabId)) {
         tab->navigate(*resolved);
         return true;
     }
@@ -666,7 +686,7 @@ void FyreEngine::handleMemoryPressure(uint8_t level) {
     m_imageLoader.clearCache();
     const auto tids = openTabIds();
     for (bridge::TabId tid : tids) {
-        if (auto* tab = tabSession(tid)) {
+        if (auto tab = tabSessionShared(tid)) {
             tab->navigation().clearFrozenSnapshots();
             tab->store().shrinkIfNeeded();
         }
@@ -681,19 +701,27 @@ void FyreEngine::flushStorage() {
 }
 
 void FyreEngine::onRenderCommit(const bridge::RenderCommit& commit) {
-    if (auto* tab = tabSession(commit.tabId)) {
+    if (auto tab = tabSessionShared(commit.tabId)) {
         tab->handleRenderCommit(commit);
     }
 }
 
 void FyreEngine::onNavigationEvent(const bridge::NavigationEvent& event) {
-    if (auto* tab = tabSession(event.tabId)) {
+    if (auto tab = tabSessionShared(event.tabId)) {
         tab->handleNavigationEvent(event);
+    }
+    NavigationObserverFn observerCopy;
+    {
+        std::lock_guard lock(m_tabsMutex);
+        observerCopy = m_navigationObserver;
+    }
+    if (observerCopy) {
+        observerCopy(event);
     }
 }
 
 void FyreEngine::onDialogRequest(const bridge::DialogRequest& request) {
-    if (auto* tab = tabSession(request.tabId)) {
+    if (auto tab = tabSessionShared(request.tabId)) {
         tab->handleDialogRequest(request);
     }
 }
@@ -708,19 +736,19 @@ void FyreEngine::onConsoleMessage(const bridge::ConsoleMessage& message) {
 }
 
 void FyreEngine::onNavigationFailure(const bridge::NavigationFailure& failure) {
-    if (auto* tab = tabSession(failure.tabId)) {
+    if (auto tab = tabSessionShared(failure.tabId)) {
         tab->handleNavigationFailure(failure);
     }
 }
 
 void FyreEngine::onConnectionStateChanged(bridge::TabId tabId, const bridge::ConnectionState& state) {
-    if (auto* tab = tabSession(tabId)) {
+    if (auto tab = tabSessionShared(tabId)) {
         tab->handleConnectionState(state);
     }
 }
 
 void FyreEngine::onFontFace(bridge::TabId tabId, const bridge::FontFacePayload& fontFace) {
-    if (auto* tab = tabSession(tabId)) {
+    if (auto tab = tabSessionShared(tabId)) {
         tab->handleFontFace(fontFace);
     }
 }

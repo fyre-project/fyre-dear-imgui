@@ -26,6 +26,60 @@ std::string fullUrlForPath(std::string_view path) {
     return out;
 }
 
+std::string routePathFromUrl(std::string_view url) {
+    if (url.empty()) {
+        return "/";
+    }
+    std::string_view rest = url;
+    if (const size_t sep = rest.find("://"); sep != std::string_view::npos) {
+        const size_t slash = rest.find('/', sep + 3);
+        rest = (slash == std::string_view::npos) ? std::string_view("/") : rest.substr(slash);
+    }
+    const size_t q = rest.find_first_of("?#");
+    if (q != std::string_view::npos) {
+        rest = rest.substr(0, q);
+    }
+    if (rest.empty()) {
+        return "/";
+    }
+    return std::string(rest);
+}
+
+std::string formatControlStateSummary(const bridge::ControlState& st) {
+    switch (st.tag) {
+    case bridge::ControlStateSchema::Checked:
+        return st.checkedValue ? "ON (true)" : "OFF (false)";
+    case bridge::ControlStateSchema::Numeric: {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%.2f", st.numericValue);
+        return std::string(buf);
+    }
+    case bridge::ControlStateSchema::Text: {
+        if (st.textValue.size() > 48) {
+            return "\"" + st.textValue.substr(0, 45) + "...\" (" + std::to_string(st.textValue.size()) + " chars)";
+        }
+        return "\"" + st.textValue + "\"";
+    }
+    case bridge::ControlStateSchema::Color:
+        return st.textValue;
+    case bridge::ControlStateSchema::Date:
+        return st.textValue;
+    case bridge::ControlStateSchema::Selection:
+    case bridge::ControlStateSchema::MultiDate: {
+        std::string out = "[";
+        for (size_t i = 0; i < st.listValues.size(); ++i) {
+            if (i > 0) out.append(", ");
+            out.append(st.listValues[i]);
+        }
+        out.push_back(']');
+        return out;
+    }
+    case bridge::ControlStateSchema::None:
+        return "none";
+    }
+    return "updated";
+}
+
 } // namespace
 
 ShowcaseController::ShowcaseController(ShowcaseOptions options)
@@ -45,10 +99,14 @@ void ShowcaseController::applyFyreImGuiTheme(bool darkMode) {
         return;
     }
     ImGuiStyle& st = ImGui::GetStyle();
+    const float preservedFontBase = st.FontSizeBase;
     if (darkMode) {
         ImGui::StyleColorsDark();
     } else {
         ImGui::StyleColorsLight();
+    }
+    if (preservedFontBase > 0.0f) {
+        st.FontSizeBase = preservedFontBase;
     }
 
     st.WindowRounding = 8.0f;
@@ -87,37 +145,43 @@ void ShowcaseController::applyFyreImGuiTheme(bool darkMode) {
         c[ImGuiCol_TabSelected] = ImVec4(0.95f, 0.44f, 0.12f, 0.90f);
         c[ImGuiCol_Text] = ImVec4(0.94f, 0.96f, 0.98f, 1.00f);
     } else {
-        c[ImGuiCol_WindowBg] = ImVec4(0.95f, 0.96f, 0.98f, 1.00f);
+        c[ImGuiCol_WindowBg] = ImVec4(0.94f, 0.96f, 0.98f, 1.00f);
         c[ImGuiCol_ChildBg] = ImVec4(0.99f, 0.99f, 1.00f, 1.00f);
-        c[ImGuiCol_Border] = ImVec4(0.78f, 0.82f, 0.88f, 1.00f);
+        c[ImGuiCol_PopupBg] = ImVec4(1.00f, 1.00f, 1.00f, 0.98f);
+        c[ImGuiCol_Border] = ImVec4(0.76f, 0.81f, 0.88f, 1.00f);
+        c[ImGuiCol_FrameBg] = ImVec4(0.92f, 0.94f, 0.97f, 1.00f);
+        c[ImGuiCol_FrameBgHovered] = ImVec4(0.86f, 0.90f, 0.95f, 1.00f);
+        c[ImGuiCol_FrameBgActive] = ImVec4(0.81f, 0.86f, 0.93f, 1.00f);
+        c[ImGuiCol_Button] = ImVec4(0.88f, 0.91f, 0.96f, 1.00f);
+        c[ImGuiCol_ButtonHovered] = ImVec4(0.82f, 0.86f, 0.93f, 1.00f);
+        c[ImGuiCol_ButtonActive] = ImVec4(0.92f, 0.38f, 0.08f, 1.00f);
         c[ImGuiCol_Header] = ImVec4(0.92f, 0.38f, 0.08f, 0.18f);
         c[ImGuiCol_HeaderHovered] = ImVec4(0.92f, 0.38f, 0.08f, 0.32f);
         c[ImGuiCol_HeaderActive] = ImVec4(0.92f, 0.38f, 0.08f, 0.48f);
         c[ImGuiCol_SliderGrab] = ImVec4(0.92f, 0.38f, 0.08f, 1.00f);
+        c[ImGuiCol_SliderGrabActive] = ImVec4(0.82f, 0.30f, 0.04f, 1.00f);
         c[ImGuiCol_CheckMark] = ImVec4(0.92f, 0.38f, 0.08f, 1.00f);
+        c[ImGuiCol_Tab] = ImVec4(0.88f, 0.91f, 0.95f, 1.00f);
+        c[ImGuiCol_TabHovered] = ImVec4(0.92f, 0.38f, 0.08f, 0.45f);
+        c[ImGuiCol_TabSelected] = ImVec4(0.92f, 0.38f, 0.08f, 0.85f);
         c[ImGuiCol_Text] = ImVec4(0.08f, 0.11f, 0.18f, 1.00f);
     }
 }
 
 void ShowcaseController::loadBrandLogoIfAvailable() {
-    if (!m_engine) {
-        return;
-    }
+    // Decode brand mark independently of FyreImageLoader LRU so memory-pressure eviction never frees it.
     if (!m_options.brandIconPath.empty()) {
-        const auto res = m_engine->imageLoader().load(m_options.brandIconPath.string());
-        if (res.phase == imgui::AsyncImagePhase::Success && res.image && res.image->valid()) {
-            m_brandImage = res.image;
+        if (auto img = imgui::FyreImageLoader::decodePngFile(m_options.brandIconPath); img.has_value() && img->valid()) {
+            m_brandImage = std::make_shared<imgui::DecodedImage>(std::move(*img));
             return;
         }
     }
-    const auto fallback = m_engine->imageLoader().load("fyre://brand");
-    if (fallback.phase == imgui::AsyncImagePhase::Success && fallback.image) {
-        m_brandImage = fallback.image;
+    if (auto fallback = imgui::FyreImageLoader::generateProcedural("fyre://brand"); fallback.has_value()) {
+        m_brandImage = std::make_shared<imgui::DecodedImage>(std::move(*fallback));
     }
 }
 
 void ShowcaseController::registerAllRoutesAndStylesheets() {
-    // Shared dialect-agnostic tokens (text/vss) + Dear ImGui dialect sheet (text/dear-imgui+vss)
     (void)m_mockHost->registerStylesheet(
         "/styles/tokens.vss",
         bridge::kSharedVssMediaType,
@@ -129,7 +193,6 @@ void ShowcaseController::registerAllRoutesAndStylesheets() {
         dearImGuiDialectVss(),
         /*offlineCached=*/true);
 
-    // Dynamic routes: /counter & /device-native (live RFC 9110 Accept negotiation!)
     (void)m_mockHost->registerDynamicRoute(
         "/counter",
         [this](std::string_view, std::string_view, const bridge::ClientProfile&) {
@@ -144,7 +207,6 @@ void ShowcaseController::registerAllRoutesAndStylesheets() {
         },
         /*offlineCached=*/true);
 
-    // Static routes for remaining 14 canonical showcase screens + sub-routes
     for (const auto& r : allShowcaseRoutes()) {
         if (r.path == "/counter" || r.path == "/device-native") {
             continue;
@@ -173,6 +235,36 @@ bool ShowcaseController::boot() {
 
     m_engine = std::make_unique<imgui::FyreEngine>(m_mockHost, cfg);
 
+    if (m_textureDestroyer) {
+        m_engine->imageLoader().setTextureDestroyer(m_textureDestroyer);
+    }
+
+    // Sync m_currentRoute & SourceInspector automatically on ALL navigations (<Link>, Back/Forward/PopToRoot!)
+    m_engine->setNavigationObserver([this](const bridge::NavigationEvent& ev) {
+        handleNavigationObserved(ev);
+    });
+
+    // Wire ShareLink & Dialog toast feedback
+    if (auto shareCap = m_engine->shareCapability()) {
+        shareCap->setAdapter([this](const imgui::SharePayload& payload) {
+            std::string msg = "Shared: " + (payload.title.empty() ? payload.url : payload.title);
+            if (!payload.url.empty() && payload.url != payload.title) {
+                msg += " (" + payload.url + ")";
+            }
+            showToast(std::move(msg));
+            return true;
+        });
+    }
+    m_mockHost->setDialogHook([this](uint64_t, const bridge::DialogResponse& resp) {
+        if (!resp.accepted) {
+            showToast("Dialog cancelled");
+        } else if (resp.text.has_value()) {
+            showToast("Prompt submitted: \"" + *resp.text + "\"");
+        } else {
+            showToast("Dialog confirmed (OK)");
+        }
+    });
+
     // Register intentional throwing view used on /resiliency BEFORE engine.start()
     (void)m_engine->registerThrowingView("ShowcaseThrowingView", [](const imgui::FyreNode&, imgui::RenderContext&) {
         throw std::runtime_error("Intentional resiliency test exception (FYRE-VIEW-001)");
@@ -184,7 +276,7 @@ bool ShowcaseController::boot() {
     // Register all 16 showcase routes & VSS stylesheets
     registerAllRoutesAndStylesheets();
 
-    // Wire interactive input hook so buttons mutate live DOM via crane-mock RenderCommits!
+    // Wire interactive input hook so buttons & form controls mutate live DOM via crane-mock RenderCommits!
     m_mockHost->setInputHook([this](bridge::TabId tid, const bridge::InputEvent& ev) {
         handleInteractiveInput(tid, ev);
     });
@@ -227,13 +319,40 @@ void ShowcaseController::setTextureUploader(imgui::TextureUploadFn uploader) {
     }
 }
 
+void ShowcaseController::setTextureDestroyer(imgui::TextureDestroyFn destroyer) {
+    m_textureDestroyer = std::move(destroyer);
+    if (m_engine) {
+        m_engine->imageLoader().setTextureDestroyer(m_textureDestroyer);
+    }
+}
+
+void ShowcaseController::showToast(std::string message, float durationSeconds) {
+    m_toastMessage = std::move(message);
+    m_toastTimer = std::max(0.1f, durationSeconds);
+}
+
+void ShowcaseController::handleNavigationObserved(const bridge::NavigationEvent& ev) {
+    if (ev.tabId != m_tabId) {
+        return;
+    }
+    if (ev.presentationHint == bridge::PresentationHint::Sheet
+        || ev.presentationHint == bridge::PresentationHint::FullScreenCover) {
+        return;
+    }
+    const std::string routePath = routePathFromUrl(ev.url);
+    if (!routePath.empty()) {
+        m_currentRoute = routePath;
+        updateInspectorForRoute(m_currentRoute);
+    }
+}
+
 void ShowcaseController::navigateToRoute(std::string_view path) {
     m_currentRoute = std::string(path);
     if (auto* tab = activeTab()) {
         tab->setLifecyclePresentationOverride(std::nullopt);
         tab->navigate(fullUrlForPath(path));
     }
-    updateInspectorForRoute(path);
+    updateInspectorForRoute(m_currentRoute);
 }
 
 void ShowcaseController::setTargetPreset(std::string_view target) {
@@ -259,12 +378,37 @@ void ShowcaseController::setColorScheme(std::string_view scheme) {
 
 void ShowcaseController::setScale(double scale) {
     if (!m_engine) return;
+    const double clampedScale = std::max(1.0, scale);
     auto prof = m_engine->clientProfile();
     char buf[32];
-    std::snprintf(buf, sizeof(buf), "%.2g", scale);
+    std::snprintf(buf, sizeof(buf), "%.2g", clampedScale);
     prof.setParam("scale", buf);
-    prof.setParam("dpi", std::to_string(static_cast<int>(std::lround(96.0 * scale))));
+    prof.setParam("dpi", std::to_string(static_cast<int>(std::lround(96.0 * clampedScale))));
     m_engine->setClientProfile(prof);
+    if (m_currentRoute == "/device-native") {
+        navigateToRoute("/device-native");
+    }
+}
+
+void ShowcaseController::updateViewport(int width, int height, double scale, double refreshHz) {
+    if (!m_engine) return;
+    const int w = std::max(320, width);
+    const int h = std::max(240, height);
+    const double s = std::max(1.0, scale);
+    const double hz = std::max(30.0, refreshHz);
+
+    auto prof = m_engine->clientProfile();
+    prof.setParam("width", std::to_string(w));
+    prof.setParam("height", std::to_string(h));
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.2g", s);
+    prof.setParam("scale", buf);
+    prof.setParam("dpi", std::to_string(static_cast<int>(std::lround(96.0 * s))));
+    m_engine->setClientProfile(prof);
+
+    if (auto* tab = activeTab()) {
+        tab->setViewport({static_cast<double>(w), static_cast<double>(h), s, hz});
+    }
     if (m_currentRoute == "/device-native") {
         navigateToRoute("/device-native");
     }
@@ -294,7 +438,25 @@ void ShowcaseController::updateInspectorForRoute(std::string_view routePath) {
 
 void ShowcaseController::handleInteractiveInput(bridge::TabId tabId, const bridge::InputEvent& ev) {
     auto* tab = activeTab();
-    if (tab == nullptr || tabId != m_tabId || ev.tag != bridge::InputEventTag::Activate) {
+    if (tab == nullptr || tabId != m_tabId) {
+        return;
+    }
+
+    // Live EditControl telemetry on /forms (and any route with #forms-live-summary)
+    if (ev.tag == bridge::InputEventTag::EditControl) {
+        const auto* node = tab->store().findNode(ev.nodeId);
+        const std::string ctrlId = (node != nullptr && node->attribute("id").has_value())
+            ? ("#" + std::string(*node->attribute("id")))
+            : ("node#" + std::to_string(ev.nodeId));
+        if (const auto* summaryNode = tab->store().findByAttrId("forms-live-summary");
+            summaryNode != nullptr && !summaryNode->childIds.empty()) {
+            const std::string msg = "Live EditControl: " + ctrlId + " = " + formatControlStateSummary(ev.controlState);
+            (void)m_mockHost->emitOps(m_tabId, {bridge::RenderOp::setText(summaryNode->childIds.front(), msg)});
+        }
+        return;
+    }
+
+    if (ev.tag != bridge::InputEventTag::Activate) {
         return;
     }
     const auto* node = tab->store().findNode(ev.nodeId);
@@ -363,7 +525,7 @@ void ShowcaseController::handleInteractiveInput(bridge::TabId tabId, const bridg
         return;
     }
 
-    // /collections dynamic InsertSubtree row
+    // /collections dynamic InsertSubtree & RemoveNode rows
     if (idAttr == "coll-add-row") {
         if (const auto* tbl = tab->store().findByAttrId("coll-table")) {
             bridge::NodeId baseId = 0;
@@ -396,10 +558,30 @@ void ShowcaseController::handleInteractiveInput(bridge::TabId tabId, const bridg
         }
         return;
     }
+    if (idAttr == "coll-remove-row") {
+        if (const auto* tbl = tab->store().findByAttrId("coll-table")) {
+            for (auto it = tbl->childIds.rbegin(); it != tbl->childIds.rend(); ++it) {
+                if (const auto* child = tab->store().findNode(*it); child != nullptr && child->tagName == "TableRow") {
+                    (void)m_mockHost->emitOps(m_tabId, {bridge::RenderOp::removeNode(child->id)});
+                    break;
+                }
+            }
+        }
+        return;
+    }
 
-    // /animations reduced motion toggle
+    // /animations reduced motion toggle + badge update
     if (idAttr == "anim-toggle-rm") {
-        setReducedMotion(!m_engine->preferences().reducedMotion);
+        const bool nextRm = !m_engine->preferences().reducedMotion;
+        setReducedMotion(nextRm);
+        if (const auto* badge = tab->store().findByAttrId("anim-rm-badge")) {
+            (void)m_mockHost->emitOps(
+                m_tabId,
+                {
+                    bridge::RenderOp::setAttribute(badge->id, "text", nextRm ? "Reduced Motion: ON" : "Reduced Motion: OFF"),
+                    bridge::RenderOp::setAttribute(badge->id, "variant", nextRm ? "warning" : "info"),
+                });
+        }
         return;
     }
 
@@ -478,6 +660,14 @@ void ShowcaseController::handleInteractiveInput(bridge::TabId tabId, const bridg
         const bool nextOffline = !m_mockHost->isSimulatedOffline();
         m_mockHost->setSimulatedOffline(nextOffline);
         m_engine->setNetworkReachability(bridge::ReachabilityState{!nextOffline, false, false, nextOffline ? "none" : "wifi"});
+        if (const auto* badge = tab->store().findByAttrId("lc-net-badge")) {
+            (void)m_mockHost->emitOps(
+                m_tabId,
+                {
+                    bridge::RenderOp::setAttribute(badge->id, "text", nextOffline ? "Network: Offline" : "Network: Online"),
+                    bridge::RenderOp::setAttribute(badge->id, "variant", nextOffline ? "danger" : "success"),
+                });
+        }
         return;
     }
     if (idAttr == "lc-failing-route") {
@@ -496,25 +686,31 @@ BenchmarkTelemetry ShowcaseController::runBenchmark200OpBurst() {
     BenchmarkTelemetry tel;
     using Clock = std::chrono::steady_clock;
 
-    // 1. Modifier cold-parse benchmark
+    // 1. Modifier cold-parse benchmark (100 distinct style chains so clearCache() isn't inside timed loop!)
     m_engine->styleParser().clearCache();
-    const std::string sampleChain = ".padding(16).bgColor(#1e293b).cornerRadius(12).alpha(0.95)";
+    std::vector<std::string> coldChains;
+    coldChains.reserve(100);
+    for (int i = 0; i < 100; ++i) {
+        coldChains.push_back(
+            ".padding(" + std::to_string(4 + (i % 24)) + ").bgColor(#1e293b).cornerRadius("
+            + std::to_string(4 + (i % 16)) + ").alpha(0.95)");
+    }
     {
         const auto t0 = Clock::now();
         for (int i = 0; i < 100; ++i) {
-            m_engine->styleParser().clearCache();
-            (void)m_engine->styleParser().parseChain(sampleChain, 1);
+            (void)m_engine->styleParser().parseChain(coldChains[static_cast<size_t>(i)], static_cast<uint64_t>(i + 1));
         }
         const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count();
         tel.modifierColdParseUs = static_cast<double>(dt) / (100.0 * 1000.0);
     }
 
     // 2. Modifier LRU hit benchmark
-    (void)m_engine->styleParser().parseChain(sampleChain, 1);
+    const std::string& hotChain = coldChains.front();
+    (void)m_engine->styleParser().parseChain(hotChain, 1);
     {
         const auto t0 = Clock::now();
         for (int i = 0; i < 1000; ++i) {
-            (void)m_engine->styleParser().parseChain(sampleChain, 1);
+            (void)m_engine->styleParser().parseChain(hotChain, 1);
         }
         const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count();
         tel.modifierLruHitUs = static_cast<double>(dt) / (1000.0 * 1000.0);
@@ -535,27 +731,30 @@ BenchmarkTelemetry ShowcaseController::runBenchmark200OpBurst() {
                 targetTextIds.push_back(row->childIds.front());
             }
         }
-        const auto burstStart = Clock::now();
-        for (int op = 0; op < 200; ++op) {
-            const auto t0 = Clock::now();
-            if (!targetTextIds.empty()) {
-                const bridge::NodeId nid = targetTextIds[static_cast<size_t>(op) % targetTextIds.size()];
-                (void)m_mockHost->emitOps(
-                    m_tabId,
-                    {bridge::RenderOp::setText(
-                        nid,
-                        "Row " + std::to_string(op % 5) + ": commit #" + std::to_string(op + 1))});
+        if (!targetTextIds.empty()) {
+            std::vector<std::string> payloads;
+            payloads.reserve(200);
+            for (int op = 0; op < 200; ++op) {
+                payloads.push_back("Row " + std::to_string(op % 5) + ": commit #" + std::to_string(op + 1));
             }
-            const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count();
-            opTimesUs.push_back(static_cast<double>(dt) / 1000.0);
-        }
-        const auto totalNs = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - burstStart).count();
-        tel.commitBurstTotalMs = static_cast<double>(totalNs) / 1'000'000.0;
-        tel.opsApplied = static_cast<int>(opTimesUs.size());
-        if (!opTimesUs.empty()) {
-            std::sort(opTimesUs.begin(), opTimesUs.end());
-            tel.commitBurstP50Us = opTimesUs[opTimesUs.size() / 2];
-            tel.commitBurstP95Us = opTimesUs[(opTimesUs.size() * 95) / 100];
+            const auto burstStart = Clock::now();
+            for (int op = 0; op < 200; ++op) {
+                const bridge::NodeId nid = targetTextIds[static_cast<size_t>(op) % targetTextIds.size()];
+                const auto t0 = Clock::now();
+                if (m_mockHost->emitOps(m_tabId, {bridge::RenderOp::setText(nid, payloads[static_cast<size_t>(op)])})
+                    == bridge::Status::Ok) {
+                    ++tel.opsApplied;
+                }
+                const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count();
+                opTimesUs.push_back(static_cast<double>(dt) / 1000.0);
+            }
+            const auto totalNs = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - burstStart).count();
+            tel.commitBurstTotalMs = static_cast<double>(totalNs) / 1'000'000.0;
+            if (!opTimesUs.empty()) {
+                std::sort(opTimesUs.begin(), opTimesUs.end());
+                tel.commitBurstP50Us = opTimesUs[opTimesUs.size() / 2];
+                tel.commitBurstP95Us = opTimesUs[(opTimesUs.size() * 95) / 100];
+            }
         }
 
         if (const auto* resNode = tab->store().findByAttrId("bench-result");
@@ -564,7 +763,8 @@ BenchmarkTelemetry ShowcaseController::runBenchmark200OpBurst() {
             std::snprintf(
                 summary,
                 sizeof(summary),
-                "200 ops in %.2f ms (p50=%.1f us, p95=%.1f us) | mod cold=%.2f us, LRU=%.2f us",
+                "%d ops in %.2f ms (p50=%.1f us, p95=%.1f us) | mod cold=%.2f us, LRU=%.2f us",
+                tel.opsApplied,
                 tel.commitBurstTotalMs,
                 tel.commitBurstP50Us,
                 tel.commitBurstP95Us,
@@ -606,7 +806,14 @@ void ShowcaseController::renderShowcaseUi(float deltaSeconds) {
         return;
     }
 
+    if (m_toastTimer > 0.0f) {
+        m_toastTimer = std::max(0.0f, m_toastTimer - std::max(0.0f, deltaSeconds));
+    }
+
     const ImGuiIO& io = ImGui::GetIO();
+    const bool darkNow = m_engine->preferences().colorScheme != bridge::ColorScheme::Light;
+    const auto uiFonts = m_engine->fontRegistry().uiFonts();
+
     ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
     ImGui::SetNextWindowSize(io.DisplaySize, ImGuiCond_Always);
 
@@ -614,10 +821,13 @@ void ShowcaseController::renderShowcaseUi(float deltaSeconds) {
         | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoBringToFrontOnFocus;
 
     if (ImGui::Begin("##FyreShowcaseRoot", nullptr, rootFlags)) {
-        const float sidebarW = io.DisplaySize.x >= 900.0f ? 248.0f : 196.0f;
+        const float maxSidebarW = std::max(180.0f, io.DisplaySize.x * 0.42f);
+        const float minSidebarW = std::min(160.0f, maxSidebarW);
+        const float initSidebarW = std::clamp(m_sidebarWidth, minSidebarW, maxSidebarW);
 
-        // ---- Left Sidebar: Brand Mark + 16 Canonical Routes + Controls ----
-        if (ImGui::BeginChild("##FyreSidebar", ImVec2(sidebarW, 0.0f), ImGuiChildFlags_Borders)) {
+        // ---- Left Sidebar (Draggable ResizeX Splitter): Brand Mark + 16 Canonical Routes + Controls ----
+        ImGui::SetNextWindowSizeConstraints(ImVec2(minSidebarW, -1.0f), ImVec2(maxSidebarW, FLT_MAX));
+        if (ImGui::BeginChild("##FyreSidebar", ImVec2(initSidebarW, 0.0f), ImGuiChildFlags_Borders | ImGuiChildFlags_ResizeX)) {
             if (m_brandImage && m_brandImage->valid()) {
                 if (m_brandTextureId == ImTextureID_Invalid && m_textureUploader) {
                     m_brandTextureId = m_textureUploader(*m_brandImage);
@@ -628,24 +838,34 @@ void ShowcaseController::renderShowcaseUi(float deltaSeconds) {
                 }
             }
             ImGui::BeginGroup();
-            ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.18f);
-            ImGui::TextColored(ImVec4(0.98f, 0.45f, 0.09f, 1.0f), "Fyre Dear ImGui");
+            ImGui::PushFont(uiFonts.bold, ImGui::GetStyle().FontSizeBase * 1.12f);
+            ImGui::TextColored(
+                darkNow ? ImVec4(0.98f, 0.45f, 0.09f, 1.0f) : ImVec4(0.84f, 0.32f, 0.04f, 1.0f),
+                "Fyre Dear ImGui");
             ImGui::PopFont();
-            ImGui::TextColored(ImVec4(0.58f, 0.65f, 0.76f, 1.0f), "text/dear-imgui+vml");
+            ImGui::TextColored(
+                darkNow ? ImVec4(0.58f, 0.65f, 0.76f, 1.0f) : ImVec4(0.36f, 0.43f, 0.54f, 1.0f),
+                "text/dear-imgui+vml");
             ImGui::EndGroup();
 
             ImGui::Separator();
 
-            const bool darkNow = m_engine->preferences().colorScheme != bridge::ColorScheme::Light;
-            if (ImGui::SmallButton(darkNow ? "Light Theme" : "Dark Theme")) {
+            const auto sidebarBtnFits = [&](const char* lbl) {
+                const float btnW = ImGui::CalcTextSize(lbl).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+                const float maxX = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
+                return ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + btnW <= maxX;
+            };
+            const char* themeLbl = darkNow ? "Light" : "Dark";
+            if (ImGui::SmallButton(themeLbl)) {
                 setColorScheme(darkNow ? "light" : "dark");
             }
-            ImGui::SameLine();
-            if (ImGui::SmallButton(m_inspector.isVisible() ? "Hide Source" : "Inspector")) {
+            const char* inspLbl = m_inspector.isVisible() ? "Hide Source" : "Inspector";
+            if (sidebarBtnFits(inspLbl)) ImGui::SameLine();
+            if (ImGui::SmallButton(inspLbl)) {
                 m_inspector.toggle();
             }
 #ifndef NDEBUG
-            ImGui::SameLine();
+            if (sidebarBtnFits("DX")) ImGui::SameLine();
             if (ImGui::SmallButton("DX")) {
                 m_engine->diagnosticsOverlay().toggle();
             }
@@ -657,7 +877,10 @@ void ShowcaseController::renderShowcaseUi(float deltaSeconds) {
                 if (route.category != lastCat) {
                     lastCat = route.category;
                     ImGui::Dummy(ImVec2(0.0f, 2.0f));
-                    ImGui::TextColored(ImVec4(0.54f, 0.62f, 0.74f, 1.0f), "%s", lastCat.c_str());
+                    ImGui::TextColored(
+                        darkNow ? ImVec4(0.54f, 0.62f, 0.74f, 1.0f) : ImVec4(0.38f, 0.45f, 0.56f, 1.0f),
+                        "%s",
+                        lastCat.c_str());
                 }
                 char itemLabel[96];
                 std::snprintf(itemLabel, sizeof(itemLabel), "%02d  %s", route.number, route.title.c_str());
@@ -668,36 +891,99 @@ void ShowcaseController::renderShowcaseUi(float deltaSeconds) {
             }
         }
         ImGui::EndChild();
+        m_sidebarWidth = ImGui::GetItemRectSize().x;
 
         ImGui::SameLine();
 
-        // ---- Main VML Viewport + Optional 3-Tab Source Inspector ----
-        const float availW = ImGui::GetContentRegionAvail().x;
-        const float inspectorW = m_inspector.isVisible() ? std::clamp(availW * 0.40f, 320.0f, 520.0f) : 0.0f;
-        const float canvasW = m_inspector.isVisible() ? std::max(260.0f, availW - inspectorW - 8.0f) : 0.0f;
+        // ---- Main VML Viewport + Optional 3-Tab Source Inspector (Draggable Splitter + Narrow-Window Stack) ----
+        const ImVec2 avail = ImGui::GetContentRegionAvail();
+        const bool showInsp = m_inspector.isVisible();
+        const bool stackVertically = showInsp && (avail.x < 560.0f);
 
-        if (ImGui::BeginChild("##FyreVmlCanvas", ImVec2(canvasW, 0.0f), ImGuiChildFlags_Borders)) {
+        auto renderCanvasContents = [&]() {
             if (const auto* info = findShowcaseRoute(m_currentRoute)) {
-                ImGui::TextColored(ImVec4(0.98f, 0.52f, 0.18f, 1.0f), "%02d / %s", info->number, info->title.c_str());
+                ImGui::PushFont(uiFonts.bold, ImGui::GetStyle().FontSizeBase);
+                ImGui::TextColored(
+                    darkNow ? ImVec4(0.98f, 0.52f, 0.18f, 1.0f) : ImVec4(0.84f, 0.32f, 0.04f, 1.0f),
+                    "%02d / %s",
+                    info->number,
+                    info->title.c_str());
+                ImGui::PopFont();
                 ImGui::SameLine();
-                ImGui::TextColored(ImVec4(0.55f, 0.62f, 0.74f, 1.0f), "(%s)", info->path.c_str());
+                ImGui::TextColored(
+                    darkNow ? ImVec4(0.55f, 0.62f, 0.74f, 1.0f) : ImVec4(0.38f, 0.45f, 0.56f, 1.0f),
+                    "(%s)",
+                    info->path.c_str());
+                ImGui::Separator();
+            } else {
+                ImGui::TextColored(
+                    darkNow ? ImVec4(0.98f, 0.52f, 0.18f, 1.0f) : ImVec4(0.84f, 0.32f, 0.04f, 1.0f),
+                    "%s",
+                    m_currentRoute.c_str());
                 ImGui::Separator();
             }
             if (auto* tab = activeTab()) {
                 tab->renderFrame(deltaSeconds);
             }
-        }
-        ImGui::EndChild();
+        };
 
-        if (m_inspector.isVisible()) {
+        if (!showInsp) {
+            if (ImGui::BeginChild("##FyreVmlCanvas", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders)) {
+                renderCanvasContents();
+            }
+            ImGui::EndChild();
+        } else if (stackVertically) {
+            ImGui::BeginGroup();
+            const float topH = std::max(140.0f, avail.y * 0.56f);
+            if (ImGui::BeginChild("##FyreVmlCanvasStack", ImVec2(avail.x, topH), ImGuiChildFlags_Borders)) {
+                renderCanvasContents();
+            }
+            ImGui::EndChild();
+            if (ImGui::BeginChild("##FyreInspectorPaneStack", ImVec2(avail.x, 0.0f), ImGuiChildFlags_Borders)) {
+                m_inspector.render(m_engine->clipboardCapability(), uiFonts.monospace, darkNow);
+            }
+            ImGui::EndChild();
+            ImGui::EndGroup();
+        } else {
+            const float defaultCanvasW = std::max(260.0f, avail.x - std::clamp(avail.x * 0.40f, 300.0f, 500.0f) - 8.0f);
+            const float minCanvasW = 240.0f;
+            const float maxCanvasW = std::max(minCanvasW + 20.0f, avail.x - 240.0f);
+            const float initCanvasW = (m_canvasSplitWidth > 0.0f)
+                ? std::clamp(m_canvasSplitWidth, minCanvasW, maxCanvasW)
+                : std::clamp(defaultCanvasW, minCanvasW, maxCanvasW);
+
+            ImGui::SetNextWindowSizeConstraints(ImVec2(minCanvasW, -1.0f), ImVec2(maxCanvasW, FLT_MAX));
+            if (ImGui::BeginChild("##FyreVmlCanvasSplit", ImVec2(initCanvasW, 0.0f), ImGuiChildFlags_Borders | ImGuiChildFlags_ResizeX)) {
+                renderCanvasContents();
+            }
+            ImGui::EndChild();
+            m_canvasSplitWidth = ImGui::GetItemRectSize().x;
+
             ImGui::SameLine();
             if (ImGui::BeginChild("##FyreInspectorPane", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders)) {
-                m_inspector.render(m_engine->clipboardCapability());
+                m_inspector.render(m_engine->clipboardCapability(), uiFonts.monospace, darkNow);
             }
             ImGui::EndChild();
         }
     }
     ImGui::End();
+
+    // Crisp transient toast overlay (ShareLink / Dialog confirmation feedback)
+    if (m_toastTimer > 0.0f && !m_toastMessage.empty()) {
+        ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y - 24.0f), ImGuiCond_Always, ImVec2(0.5f, 1.0f));
+        ImGui::SetNextWindowBgAlpha(0.92f);
+        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.98f, 0.45f, 0.09f, 0.90f));
+        const ImGuiWindowFlags toastFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize
+            | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
+        if (ImGui::Begin("##FyreToastBanner", nullptr, toastFlags)) {
+            ImGui::TextColored(
+                darkNow ? ImVec4(0.98f, 0.65f, 0.25f, 1.0f) : ImVec4(0.84f, 0.32f, 0.04f, 1.0f),
+                "%s",
+                m_toastMessage.c_str());
+        }
+        ImGui::End();
+        ImGui::PopStyleColor();
+    }
 
 #ifndef NDEBUG
     m_engine->diagnosticsOverlay().render(m_engine->diagnostics());

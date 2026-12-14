@@ -62,11 +62,17 @@ int main(int argc, char** argv) {
     // 5. Render a real Dear ImGui frame headlessly via HeadlessRasterizer
     ImGuiContext* ctx = ImGui::CreateContext();
     ImGui::SetCurrentContext(ctx);
+    ImGui::GetIO().IniFilename = nullptr;
     fyre::imgui::HeadlessRasterizer rasterizer(800, 480);
     rasterizer.attachToImGuiIO(ImGui::GetIO());
+    (void)engine.fontRegistry().loadDefaultUiFonts(16.0f);
+    engine.imageLoader().setTextureDestroyer([&](uint64_t texId) {
+        rasterizer.destroyTexture(static_cast<ImTextureID>(texId));
+    });
     ImGui::StyleColorsDark();
 
     for (int frame = 0; frame < 2; ++frame) {
+        (void)engine.flushPendingFonts();
         ImGui::GetIO().DeltaTime = 1.0f / 60.0f;
         ImGui::NewFrame();
         ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
@@ -90,6 +96,8 @@ int main(int argc, char** argv) {
               << ", elements=" << (manifest ? manifest->elements.size() : 0)
               << ", pixels=" << rasterizer.countNonBackgroundPixels() << "\n";
 
+    engine.imageLoader().clearCache();
+    engine.fontRegistry().resetUiFonts();
     ImGui::DestroyContext(ctx);
     return 0;
 }

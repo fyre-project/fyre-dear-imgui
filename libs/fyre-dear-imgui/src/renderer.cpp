@@ -3,30 +3,29 @@
 #include "fyre/imgui/engine.hpp"
 #include "fyre/imgui/json_utils.hpp"
 #include "fyre/imgui/safe_attributes.hpp"
+#include "imgui_internal.h"
+#include "renderer_widgets.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <sstream>
 
 namespace fyre::imgui {
 
 namespace {
 
-ImVec4 toImVec4(const RgbaColor& c) noexcept {
-    return ImVec4(c.r, c.g, c.b, c.a);
-}
-
-ImU32 toImU32(const RgbaColor& c) noexcept {
-    return ImGui::ColorConvertFloat4ToU32(toImVec4(c));
-}
+using detail::toImU32;
+using detail::toImVec4;
 
 struct StyleScopeGuard {
     int pushedCols = 0;
     int pushedVars = 0;
     bool pushedFont = false;
     bool pushedDisabled = false;
+    bool pushedExplicitId = false;
 
     void pushCol(ImGuiCol idx, const RgbaColor& c) {
         ImGui::PushStyleColor(idx, toImVec4(c));
@@ -55,7 +54,17 @@ struct StyleScopeGuard {
         }
     }
 
+    void pushExplicitId(const std::string& idStr) {
+        if (!idStr.empty()) {
+            ImGui::PushID(idStr.c_str());
+            pushedExplicitId = true;
+        }
+    }
+
     ~StyleScopeGuard() {
+        if (pushedExplicitId) {
+            ImGui::PopID();
+        }
         if (pushedDisabled) {
             ImGui::EndDisabled();
         }
@@ -79,6 +88,34 @@ struct NodeIdScopeGuard {
     ~NodeIdScopeGuard() {
         ImGui::PopID();
         ImGui::PopID();
+    }
+};
+
+// Shrinks ImGuiWindow::WorkRect.Max.x and ContentRegionRect.Max.x cleanly inside padded containers
+// (Cards, Sections, GroupBoxes, boxed VStacks) so -FLT_MIN, ProgressBar, PlotLines, TextEditor, etc.
+// honor right-side padding and never clip past the container border.
+struct WorkRectRightPadGuard {
+    ImGuiWindow* win = nullptr;
+    float savedWorkMaxX = 0.0f;
+    float savedContentMaxX = 0.0f;
+
+    explicit WorkRectRightPadGuard(float rightLimitScreenX) {
+        win = ImGui::GetCurrentWindow();
+        if (win != nullptr) {
+            savedWorkMaxX = win->WorkRect.Max.x;
+            savedContentMaxX = win->ContentRegionRect.Max.x;
+            const float minAllowed = win->DC.CursorPos.x + 40.0f;
+            const float clamped = std::max(minAllowed, std::min(savedWorkMaxX, rightLimitScreenX));
+            win->WorkRect.Max.x = clamped;
+            win->ContentRegionRect.Max.x = std::min(savedContentMaxX, clamped);
+        }
+    }
+
+    ~WorkRectRightPadGuard() {
+        if (win != nullptr) {
+            win->WorkRect.Max.x = savedWorkMaxX;
+            win->ContentRegionRect.Max.x = savedContentMaxX;
+        }
     }
 };
 
@@ -121,17 +158,63 @@ std::vector<std::string> parseOptionCsv(std::string_view raw) {
     return out;
 }
 
-std::string rgbaToHex(const float rgba[4]) {
-    const auto toByte = [](float f) -> unsigned {
-        return static_cast<unsigned>(std::clamp(std::lround(f * 255.0f), 0l, 255l));
-    };
-    char buf[16];
-    std::snprintf(buf, sizeof(buf), "#%02x%02x%02x", toByte(rgba[0]), toByte(rgba[1]), toByte(rgba[2]));
-    return std::string(buf);
-}
-
 bool isTemplateSlotNode(const FyreNode& node) {
     return node.attribute("template").has_value();
+}
+
+float applyDimConstraints(float value, std::optional<float> minV, std::optional<float> maxV) noexcept {
+    if (minV.has_value()) value = std::max(value, *minV);
+    if (maxV.has_value()) value = std::min(value, *maxV);
+    return value;
+}
+
+void applyHorizontalAlignment(float itemWidth, std::string_view align) {
+    if (align.empty()) return;
+    const std::string lower = SafeAttributes::toLowerAscii(SafeAttributes::trimAscii(align));
+    const float avail = ImGui::GetContentRegionAvail().x;
+    if (avail <= itemWidth) return;
+    if (lower == "center" || lower == ".center") {
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (avail - itemWidth) * 0.5f);
+    } else if (lower == "right" || lower == "trailing" || lower == ".trailing" || lower == ".right") {
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (avail - itemWidth));
+    }
+}
+
+std::string truncateLineLimit(std::string_view text, int limit) {
+    if (limit <= 0) {
+        return std::string(text);
+    }
+    int lines = 1;
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\n') {
+            if (lines >= limit) {
+                return std::string(text.substr(0, i)) + "...";
+            }
+            ++lines;
+        }
+    }
+    return std::string(text);
+}
+
+void drawTextDecorations(const ResolvedImGuiStyle& style) {
+    if (!style.underline && !style.strikethrough) {
+        return;
+    }
+    const ImVec2 rMin = ImGui::GetItemRectMin();
+    const ImVec2 rMax = ImGui::GetItemRectMax();
+    if (rMax.x <= rMin.x || rMax.y <= rMin.y) {
+        return;
+    }
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImU32 col = ImGui::GetColorU32(ImGuiCol_Text);
+    if (style.underline) {
+        const float y = rMax.y - 1.0f;
+        dl->AddLine(ImVec2(rMin.x, y), ImVec2(rMax.x, y), col, 1.0f);
+    }
+    if (style.strikethrough) {
+        const float y = rMin.y + (rMax.y - rMin.y) * 0.52f;
+        dl->AddLine(ImVec2(rMin.x, y), ImVec2(rMax.x, y), col, 1.2f);
+    }
 }
 
 } // namespace
@@ -281,6 +364,19 @@ void RenderContext::dispatchAttributeMutation(
 // ImGuiRenderer
 // ============================================================================
 
+void ImGuiRenderer::prunePerDocumentState() {
+    m_hoveredNodes.clear();
+    m_lastFocusedNode.reset();
+    m_textBuffers.clear();
+    m_searchBuffers.clear();
+    m_colorBuffers.clear();
+    m_tabStates.clear();
+    m_datePopupStates.clear();
+    m_toggleAnim.clear();
+    m_lastNodeWidths.clear();
+    m_radioGroupSelection.clear();
+}
+
 const ResolvedImGuiStyle& ImGuiRenderer::resolveNodeStyle(const FyreNode& node, RenderContext& ctx) {
     if (node.hasCachedStyle
         && node.cachedStyleVersion == node.styleRevision
@@ -295,13 +391,14 @@ const ResolvedImGuiStyle& ImGuiRenderer::resolveNodeStyle(const FyreNode& node, 
         statements.emplace_back(*inlineStyle);
     }
 
+    const auto* modsPtr = (ctx.customModifiersPtr != nullptr) ? ctx.customModifiersPtr : &ctx.customModifiers;
     if (ctx.styleParser != nullptr && !statements.empty()) {
         node.cachedStyle = ctx.styleParser->resolveStatements(
             node.tagName,
             statements,
             node.attributes,
             ctx.modifierGeneration,
-            &ctx.customModifiers,
+            modsPtr,
             ctx.diagnostics,
             node.summary());
     } else {
@@ -314,18 +411,46 @@ const ResolvedImGuiStyle& ImGuiRenderer::resolveNodeStyle(const FyreNode& node, 
     return node.cachedStyle;
 }
 
+float ImGuiRenderer::estimateChildWidth(const FyreNode& child, const RenderContext& ctx) const {
+    if (const auto it = m_lastNodeWidths.find(child.id); it != m_lastNodeWidths.end() && it->second > 1.0f) {
+        return it->second;
+    }
+    const auto& st = ImGui::GetStyle();
+    if (child.tagName == "Button" || child.tagName == "SmallButton" || child.tagName == "NavigationLink" || child.tagName == "ShareLink") {
+        std::string lbl = ctx.collectText(child);
+        if (lbl.empty()) lbl = std::string(child.attribute("title").value_or(child.attribute("label").value_or("Button")));
+        return ImGui::CalcTextSize(lbl.c_str()).x + st.FramePadding.x * 2.0f + 4.0f;
+    }
+    if (child.tagName == "Badge") {
+        const std::string txt(child.attribute("text").value_or(ctx.collectText(child)));
+        return ImGui::CalcTextSize(txt.c_str()).x + 18.0f;
+    }
+    if (child.tagName == "Text" || child.tagName == "Link" || child.tagName == "Label") {
+        const std::string txt = ctx.collectText(child);
+        return ImGui::CalcTextSize(txt.c_str()).x + 8.0f;
+    }
+    if (const auto wAttr = child.attribute("width"); wAttr.has_value()) {
+        return static_cast<float>(SafeAttributes::parseNonNegativeExtent(*wAttr, 80.0, nullptr));
+    }
+    return 96.0f;
+}
+
 void ImGuiRenderer::recordGeometryAndInteractions(
     const FyreNode& node,
     const ResolvedImGuiStyle& style,
     const std::string& renderedText,
     RenderContext& ctx) {
-    if (ctx.isLifecycleTemplate) {
-        return;
-    }
     const ImVec2 rMin = ImGui::GetItemRectMin();
     const ImVec2 rMax = ImGui::GetItemRectMax();
     const double w = std::max(0.0, static_cast<double>(rMax.x - rMin.x));
     const double h = std::max(0.0, static_cast<double>(rMax.y - rMin.y));
+    if (w > 0.0 && std::isfinite(w)) {
+        m_lastNodeWidths[node.id] = static_cast<float>(w);
+    }
+
+    if (ctx.isLifecycleTemplate) {
+        return;
+    }
 
     if (ctx.geometry != nullptr && std::isfinite(rMin.x) && std::isfinite(rMin.y)) {
         const bridge::Rect box{static_cast<double>(rMin.x), static_cast<double>(rMin.y), w, h};
@@ -432,13 +557,19 @@ void ImGuiRenderer::renderNode(const FyreNode& node, RenderContext& ctx) {
 
     NodeIdScopeGuard idGuard(node.id);
 
-    // 1. Lookup exact case-sensitive element registration (SPEC.md §5.4)
-    std::optional<RegisteredViewEntry> regEntry;
+    // 1. Exact case-sensitive lookup (lock-free zero-copy when registry is frozen after engine.start()!)
+    const RegisteredViewEntry* regPtr = nullptr;
+    std::optional<RegisteredViewEntry> regFallbackStorage;
     if (ctx.registry != nullptr) {
-        regEntry = ctx.registry->lookupExact(node.tagName);
+        if (ctx.registry->isFrozen()) {
+            regPtr = ctx.registry->lookupExactFrozen(node.tagName);
+        } else {
+            regFallbackStorage = ctx.registry->lookupExact(node.tagName);
+            regPtr = regFallbackStorage ? &*regFallbackStorage : nullptr;
+        }
     }
 
-    if (!regEntry.has_value()) {
+    if (regPtr == nullptr) {
         if (ctx.diagnostics != nullptr) {
             const auto suggestion = ctx.registry != nullptr ? ctx.registry->suggestTag(node.tagName) : std::nullopt;
             if (suggestion.has_value()) {
@@ -458,7 +589,6 @@ void ImGuiRenderer::renderNode(const FyreNode& node, RenderContext& ctx) {
                     node.summary());
             }
         }
-        // Render child elements transparently inside neutral group without applying parent modifiers
         ImGui::BeginGroup();
         for (bridge::NodeId cid : node.childIds) {
             if (const FyreNode* ch = ctx.findNode(cid); ch != nullptr && !isTemplateSlotNode(*ch)) {
@@ -473,7 +603,7 @@ void ImGuiRenderer::renderNode(const FyreNode& node, RenderContext& ctx) {
     if (ctx.ariaSnapshotOut != nullptr) {
         (*ctx.ariaSnapshotOut)[node.id] = SafeAttributes::parseAria(
             node.attributes,
-            regEntry->spec.defaultAriaRole,
+            regPtr->spec.defaultAriaRole,
             ctx.diagnostics,
             node.summary());
     }
@@ -491,6 +621,9 @@ void ImGuiRenderer::renderNode(const FyreNode& node, RenderContext& ctx) {
     // 4. Push scoped ImGui styles & colors (RAII-safe against custom view exceptions!)
     StyleScopeGuard styleGuard;
     styleGuard.beginDisabled(isDisabled);
+    if (style.explicitId.has_value()) {
+        styleGuard.pushExplicitId(*style.explicitId);
+    }
     if (style.alpha.has_value()) styleGuard.pushVar(ImGuiStyleVar_Alpha, *style.alpha);
     if (style.framePadding.has_value()) {
         styleGuard.pushVar(ImGuiStyleVar_FramePadding, ImVec2(style.framePadding->x, style.framePadding->y));
@@ -532,18 +665,64 @@ void ImGuiRenderer::renderNode(const FyreNode& node, RenderContext& ctx) {
     if (style.headerHoveredColor.has_value()) styleGuard.pushCol(ImGuiCol_HeaderHovered, *style.headerHoveredColor);
     if (style.headerActiveColor.has_value()) styleGuard.pushCol(ImGuiCol_HeaderActive, *style.headerActiveColor);
     if (style.borderColor.has_value()) styleGuard.pushCol(ImGuiCol_Border, *style.borderColor);
+    if (style.accentColor.has_value()) {
+        styleGuard.pushCol(ImGuiCol_SliderGrab, *style.accentColor);
+        styleGuard.pushCol(ImGuiCol_SliderGrabActive, *style.accentColor);
+        styleGuard.pushCol(ImGuiCol_CheckMark, *style.accentColor);
+        styleGuard.pushCol(ImGuiCol_PlotHistogram, *style.accentColor);
+        styleGuard.pushCol(ImGuiCol_PlotLines, *style.accentColor);
+        styleGuard.pushCol(ImGuiCol_TabSelected, *style.accentColor);
+    }
 
-    // Optional font family / fontSize resolution
-    ImFont* matchedFont = nullptr;
-    if (style.fontFamily.has_value() && ctx.fontRegistry != nullptr) {
-        const uint16_t weight = static_cast<uint16_t>(style.fontWeight.value_or(style.bold ? 700 : 400));
-        const auto fstyle = style.italic ? bridge::FontStyle::Italic : bridge::FontStyle::Normal;
-        if (const auto match = ctx.fontRegistry->matchFont(*style.fontFamily, weight, fstyle); match.has_value()) {
-            matchedFont = match->imguiFont;
+    // Resolve font family / bold / italic / monospace / fontSize
+    ImFont* selectedFont = nullptr;
+    if (style.fontFamily.has_value()) {
+        const std::string lowerFam = SafeAttributes::toLowerAscii(SafeAttributes::trimAscii(*style.fontFamily));
+        if (lowerFam == "monospace" || lowerFam == "mono" || lowerFam == "courier" || lowerFam == "menlo" || lowerFam == "cousine") {
+            selectedFont = ctx.uiFonts.monospace;
+        } else if (ctx.fontRegistry != nullptr) {
+            const uint16_t weight = static_cast<uint16_t>(style.fontWeight.value_or(style.bold ? 700 : 400));
+            const auto fstyle = style.italic ? bridge::FontStyle::Italic : bridge::FontStyle::Normal;
+            if (const auto match = ctx.fontRegistry->matchFont(*style.fontFamily, weight, fstyle); match.has_value()) {
+                selectedFont = match->imguiFont;
+            }
         }
     }
-    if (matchedFont != nullptr || style.fontSize.has_value()) {
-        styleGuard.pushFont(matchedFont, style.fontSize.value_or(0.0f));
+    if (selectedFont == nullptr) {
+        const bool wantBold = style.bold || (style.fontWeight.has_value() && *style.fontWeight >= 600);
+        if (style.monospace && ctx.uiFonts.monospace != nullptr) {
+            selectedFont = ctx.uiFonts.monospace;
+        } else if (wantBold && style.italic && ctx.uiFonts.boldItalic != nullptr) {
+            selectedFont = ctx.uiFonts.boldItalic;
+        } else if (wantBold && ctx.uiFonts.bold != nullptr) {
+            selectedFont = ctx.uiFonts.bold;
+        } else if (style.italic && ctx.uiFonts.italic != nullptr) {
+            selectedFont = ctx.uiFonts.italic;
+        }
+    }
+    if (selectedFont != nullptr || style.fontSize.has_value()) {
+        styleGuard.pushFont(selectedFont, style.fontSize.value_or(0.0f));
+    }
+
+    // Optional .searchable($binding) modifier bar
+    if (style.searchBindingAttr.has_value() && !style.searchBindingAttr->empty()) {
+        const std::string& bindAttr = *style.searchBindingAttr;
+        const std::string auth(node.attribute(bindAttr).value_or(""));
+        auto& sbuf = m_searchBuffers[node.id];
+        const std::string searchId = "##search_" + std::to_string(node.id);
+        const ImGuiID swid = ImGui::GetID(searchId.c_str());
+        if (ImGui::GetActiveID() != swid && sbuf != auth) {
+            sbuf = auth;
+        }
+        ImGui::SetNextItemWidth(detail::computeLabeledItemWidth("", std::nullopt));
+        if (detail::inputTextWithHintStdString(searchId.c_str(), "Search...", sbuf)) {
+            ctx.dispatchAttributeMutation(
+                node,
+                bindAttr,
+                sbuf,
+                bindAttr + "Changed",
+                std::string("{\"value\":") + escapeJsonString(sbuf) + "}");
+        }
     }
 
     // Programmatic focus hand-off (SetFocus)
@@ -553,10 +732,10 @@ void ImGuiRenderer::renderNode(const FyreNode& node, RenderContext& ctx) {
     }
 
     // 5. Custom View Builder with Fault Isolation (FYRE-VIEW-001)
-    if (regEntry->isCustom && regEntry->customBuilder) {
+    if (regPtr->isCustom && regPtr->customBuilder) {
         ImGui::BeginGroup();
         try {
-            regEntry->customBuilder(node, ctx);
+            regPtr->customBuilder(node, ctx);
         } catch (const std::exception& ex) {
             if (ctx.diagnostics != nullptr) {
                 ctx.diagnostics->emit(
@@ -638,7 +817,13 @@ void ImGuiRenderer::renderBuiltInElement(
     RenderContext& ctx) {
     const std::string_view tag = node.tagName;
 
-    auto renderChildrenList = [&](bool horizontal, float spacing) {
+    auto renderChildrenList = [&](bool horizontal, float spacing, bool wrapHorizontal = false) {
+        ImGuiWindow* win = ImGui::GetCurrentWindow();
+        const float maxRightX = (win != nullptr)
+            ? win->WorkRect.Max.x
+            : (ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x);
+        const float gap = spacing >= 0.0f ? spacing : ImGui::GetStyle().ItemSpacing.x;
+
         bool first = true;
         for (bridge::NodeId cid : node.childIds) {
             const FyreNode* ch = ctx.findNode(cid);
@@ -647,7 +832,15 @@ void ImGuiRenderer::renderBuiltInElement(
             }
             if (!first) {
                 if (horizontal) {
-                    ImGui::SameLine(0.0f, spacing >= 0.0f ? spacing : -1.0f);
+                    if (wrapHorizontal) {
+                        const float lastRight = ImGui::GetItemRectMax().x;
+                        const float nextEstW = estimateChildWidth(*ch, ctx);
+                        if (lastRight + gap + nextEstW <= maxRightX) {
+                            ImGui::SameLine(0.0f, gap);
+                        }
+                    } else {
+                        ImGui::SameLine(0.0f, spacing >= 0.0f ? spacing : -1.0f);
+                    }
                 } else if (spacing > 0.0f) {
                     ImGui::Dummy(ImVec2(0.0f, spacing));
                 }
@@ -662,31 +855,45 @@ void ImGuiRenderer::renderBuiltInElement(
         const float spacing = node.attribute("spacing").has_value()
             ? static_cast<float>(SafeAttributes::parseNonNegativeExtent(*node.attribute("spacing"), 6.0, ctx.diagnostics, node.summary(), "spacing"))
             : -1.0f;
-        const bool drawBox = style.bgColor.has_value() || style.borderColor.has_value() || style.paddingTop.has_value();
-        const float padX = style.paddingLeft.value_or(drawBox ? 10.0f : 0.0f);
-        const float padY = style.paddingTop.value_or(drawBox ? 8.0f : 0.0f);
+        const bool drawBox = style.bgColor.has_value() || style.borderColor.has_value()
+            || style.paddingTop.has_value() || style.paddingBottom.has_value()
+            || style.paddingLeft.has_value() || style.paddingRight.has_value();
+        const float padLeft = style.paddingLeft.value_or(drawBox ? 10.0f : 0.0f);
+        const float padRight = style.paddingRight.value_or(padLeft);
+        const float padTop = style.paddingTop.value_or(drawBox ? 8.0f : 0.0f);
+        const float padBottom = style.paddingBottom.value_or(padTop);
 
         if (drawBox) {
+            const float availW = std::max(60.0f, ImGui::GetContentRegionAvail().x);
+            const float targetW = applyDimConstraints(
+                style.width.value_or(availW),
+                style.minWidth,
+                style.maxWidth);
+            const float boxW = std::min(targetW, availW);
+            const ImVec2 startScreen = ImGui::GetCursorScreenPos();
+
             ImDrawList* dl = ImGui::GetWindowDrawList();
             ImDrawListSplitter splitter;
             splitter.Split(dl, 2);
             splitter.SetCurrentChannel(dl, 1);
+
             ImGui::BeginGroup();
-            if (padY > 0.0f) ImGui::Dummy(ImVec2(0.0f, padY));
-            if (padX > 0.0f) ImGui::Indent(padX);
-            renderChildrenList(false, spacing);
-            if (padX > 0.0f) ImGui::Unindent(padX);
-            if (padY > 0.0f) ImGui::Dummy(ImVec2(0.0f, padY));
+            if (padTop > 0.0f) ImGui::Dummy(ImVec2(boxW, padTop));
+            if (padLeft > 0.0f) ImGui::Indent(padLeft);
+            {
+                WorkRectRightPadGuard rightPadGuard(startScreen.x + boxW - padRight);
+                renderChildrenList(false, spacing);
+            }
+            if (padLeft > 0.0f) ImGui::Unindent(padLeft);
+            if (padBottom > 0.0f) ImGui::Dummy(ImVec2(0.0f, padBottom));
             ImGui::EndGroup();
 
-            ImVec2 bMin = ImGui::GetItemRectMin();
-            ImVec2 bMax = ImGui::GetItemRectMax();
-            if (style.fillWidth) {
-                bMax.x = std::max(bMax.x, ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x);
-            } else if (style.width.has_value()) {
-                bMax.x = std::max(bMax.x, bMin.x + *style.width);
+            ImVec2 bMin(startScreen.x, ImGui::GetItemRectMin().y);
+            ImVec2 bMax(startScreen.x + boxW, ImGui::GetItemRectMax().y);
+            if (style.height.has_value() || style.minHeight.has_value()) {
+                const float minH = applyDimConstraints(style.height.value_or(0.0f), style.minHeight, style.maxHeight);
+                bMax.y = std::max(bMax.y, bMin.y + minH);
             }
-            bMax.x += padX;
             const float radius = style.cornerRadius.value_or(style.childRounding.value_or(8.0f));
             splitter.SetCurrentChannel(dl, 0);
             if (style.bgColor.has_value()) {
@@ -705,12 +912,24 @@ void ImGuiRenderer::renderBuiltInElement(
         return;
     }
 
-    if (tag == "HStack" || tag == "Flow") {
+    if (tag == "Flow") {
         const float spacing = node.attribute("spacing").has_value()
             ? static_cast<float>(SafeAttributes::parseNonNegativeExtent(*node.attribute("spacing"), 8.0, ctx.diagnostics, node.summary(), "spacing"))
             : 8.0f;
         ImGui::BeginGroup();
-        renderChildrenList(true, spacing);
+        renderChildrenList(true, spacing, /*wrapHorizontal=*/true);
+        ImGui::EndGroup();
+        recordGeometryAndInteractions(node, style, {}, ctx);
+        return;
+    }
+
+    if (tag == "HStack") {
+        const float spacing = node.attribute("spacing").has_value()
+            ? static_cast<float>(SafeAttributes::parseNonNegativeExtent(*node.attribute("spacing"), 8.0, ctx.diagnostics, node.summary(), "spacing"))
+            : 8.0f;
+        const bool wrap = SafeAttributes::parseExplicitBool(node.attributes, "wrap", false);
+        ImGui::BeginGroup();
+        renderChildrenList(true, spacing, wrap);
         ImGui::EndGroup();
         recordGeometryAndInteractions(node, style, {}, ctx);
         return;
@@ -725,32 +944,43 @@ void ImGuiRenderer::renderBuiltInElement(
             if (ch == nullptr || isTemplateSlotNode(*ch)) continue;
             ImGui::SetCursorPos(startPos);
             renderNode(*ch, ctx);
+            const ImVec2 itemSz = ImGui::GetItemRectSize();
             const ImVec2 end = ImGui::GetCursorPos();
-            maxExtent.x = std::max(maxExtent.x, end.x);
-            maxExtent.y = std::max(maxExtent.y, end.y);
+            maxExtent.x = std::max(maxExtent.x, startPos.x + itemSz.x);
+            maxExtent.y = std::max(maxExtent.y, std::max(end.y, startPos.y + itemSz.y));
         }
-        ImGui::SetCursorPos(ImVec2(startPos.x, maxExtent.y));
+        const float zW = std::max(0.0f, maxExtent.x - startPos.x);
+        const float zH = std::max(0.0f, maxExtent.y - startPos.y);
+        ImGui::SetCursorPos(startPos);
+        ImGui::Dummy(ImVec2(zW, zH));
         ImGui::EndGroup();
         recordGeometryAndInteractions(node, style, {}, ctx);
         return;
     }
 
     if (tag == "Window" || tag == "Child" || tag == "ScrollView" || tag == "List") {
-        const float w = style.width.value_or(
+        float w = style.width.value_or(
             node.attribute("width").has_value()
                 ? static_cast<float>(SafeAttributes::parseNonNegativeExtent(*node.attribute("width"), 0.0, ctx.diagnostics, node.summary(), "width"))
                 : 0.0f);
-        const float h = style.height.value_or(
+        float h = style.height.value_or(
             node.attribute("height").has_value()
                 ? static_cast<float>(SafeAttributes::parseNonNegativeExtent(*node.attribute("height"), 0.0, ctx.diagnostics, node.summary(), "height"))
-                : (tag == "ScrollView" || tag == "List" ? 220.0f : 0.0f));
+                : (style.fillHeight ? std::max(120.0f, ImGui::GetContentRegionAvail().y) : (tag == "ScrollView" || tag == "List" ? 220.0f : 0.0f)));
+        if (w > 0.0f) w = applyDimConstraints(w, style.minWidth, style.maxWidth);
+        if (h > 0.0f) h = applyDimConstraints(h, style.minHeight, style.maxHeight);
 
         ImGuiChildFlags cflags = ImGuiChildFlags_AutoResizeY;
         if (h > 0.0f) {
             cflags = ImGuiChildFlags_None;
         }
-        if (SafeAttributes::parseExplicitBool(node.attributes, "border", tag == "Child" || tag == "Window")) {
+        if (SafeAttributes::parseExplicitBool(node.attributes, "border", tag == "Child" || tag == "Window" || tag == "ScrollView")) {
             cflags |= ImGuiChildFlags_Borders;
+        }
+        if (style.minWidth.has_value() || style.maxWidth.has_value() || style.minHeight.has_value() || style.maxHeight.has_value()) {
+            ImGui::SetNextWindowSizeConstraints(
+                ImVec2(style.minWidth.value_or(0.0f), style.minHeight.value_or(0.0f)),
+                ImVec2(style.maxWidth.value_or(FLT_MAX), style.maxHeight.value_or(FLT_MAX)));
         }
         const std::string cidStr = "##" + node.tagName + "_" + std::to_string(node.id);
         if (ImGui::BeginChild(cidStr.c_str(), ImVec2(w, h), cflags)) {
@@ -788,7 +1018,8 @@ void ImGuiRenderer::renderBuiltInElement(
 
     if (tag == "Card" || tag == "Section" || tag == "GroupBox") {
         const float availW = std::max(80.0f, ImGui::GetContentRegionAvail().x);
-        const float cardW = style.width.has_value() ? std::min(*style.width, availW) : availW;
+        float cardW = style.width.has_value() ? std::min(*style.width, availW) : availW;
+        cardW = std::min(availW, applyDimConstraints(cardW, style.minWidth, style.maxWidth));
         const ImVec2 startScreen = ImGui::GetCursorScreenPos();
 
         ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -796,48 +1027,62 @@ void ImGuiRenderer::renderBuiltInElement(
         splitter.Split(dl, 2);
         splitter.SetCurrentChannel(dl, 1);
 
-        const float padX = style.paddingLeft.value_or(14.0f);
-        const float padY = style.paddingTop.value_or(12.0f);
-        // PushTextWrapPos uses WINDOW-LOCAL X coordinates (not screen coordinates!)
-        const float wrapLocalX = ImGui::GetCursorPosX() + std::max(40.0f, cardW - padX);
+        const float padLeft = style.paddingLeft.value_or(14.0f);
+        const float padRight = style.paddingRight.value_or(padLeft);
+        const float padTop = style.paddingTop.value_or(12.0f);
+        const float padBottom = style.paddingBottom.value_or(padTop);
+        const float innerW = std::max(40.0f, cardW - padLeft - padRight);
+        const float wrapLocalX = ImGui::GetCursorPosX() + padLeft + innerW;
 
         ImGui::BeginGroup();
         ImGui::PushTextWrapPos(wrapLocalX);
-        ImGui::Dummy(ImVec2(cardW, padY));
-        ImGui::Indent(padX);
+        ImGui::Dummy(ImVec2(cardW, padTop));
+        ImGui::Indent(padLeft);
+        {
+            WorkRectRightPadGuard rightPadGuard(startScreen.x + cardW - padRight);
 
-        if (const auto title = node.attribute("title").has_value()
-                ? node.attribute("title")
-                : (node.attribute("header").has_value() ? node.attribute("header") : node.attribute("label"));
-            title.has_value() && !title->empty()) {
-            ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.12f);
-            ImGui::TextColored(
-                ctx.darkMode ? ImVec4(0.95f, 0.97f, 1.0f, 1.0f) : ImVec4(0.10f, 0.14f, 0.22f, 1.0f),
-                "%s",
-                std::string(*title).c_str());
-            ImGui::PopFont();
-            if (const auto sub = node.attribute("subtitle"); sub.has_value() && !sub->empty()) {
-                ImGui::TextColored(ImVec4(0.58f, 0.65f, 0.76f, 1.0f), "%s", std::string(*sub).c_str());
+            if (const auto title = node.attribute("title").has_value()
+                    ? node.attribute("title")
+                    : (node.attribute("header").has_value() ? node.attribute("header") : node.attribute("label"));
+                title.has_value() && !title->empty()) {
+                ImGui::PushFont(ctx.uiFonts.bold, ImGui::GetStyle().FontSizeBase * 1.08f);
+                ImGui::TextColored(
+                    ctx.darkMode ? ImVec4(0.95f, 0.97f, 1.0f, 1.0f) : ImVec4(0.08f, 0.12f, 0.20f, 1.0f),
+                    "%s",
+                    std::string(*title).c_str());
+                ImGui::PopFont();
+                if (const auto sub = node.attribute("subtitle"); sub.has_value() && !sub->empty()) {
+                    ImGui::TextColored(
+                        ctx.darkMode ? ImVec4(0.60f, 0.68f, 0.80f, 1.0f) : ImVec4(0.36f, 0.43f, 0.54f, 1.0f),
+                        "%s",
+                        std::string(*sub).c_str());
+                }
+                ImGui::Dummy(ImVec2(0.0f, 4.0f));
             }
-            ImGui::Dummy(ImVec2(0.0f, 4.0f));
+
+            renderChildrenList(false, 6.0f);
+
+            if (const auto footer = node.attribute("footer"); footer.has_value() && !footer->empty()) {
+                ImGui::Dummy(ImVec2(0.0f, 4.0f));
+                ImGui::TextColored(
+                    ctx.darkMode ? ImVec4(0.55f, 0.62f, 0.72f, 1.0f) : ImVec4(0.40f, 0.46f, 0.56f, 1.0f),
+                    "%s",
+                    std::string(*footer).c_str());
+            }
         }
-
-        renderChildrenList(false, 6.0f);
-
-        if (const auto footer = node.attribute("footer"); footer.has_value() && !footer->empty()) {
-            ImGui::Dummy(ImVec2(0.0f, 4.0f));
-            ImGui::TextColored(ImVec4(0.55f, 0.62f, 0.72f, 1.0f), "%s", std::string(*footer).c_str());
-        }
-
-        ImGui::Unindent(padX);
-        ImGui::Dummy(ImVec2(0.0f, padY));
+        ImGui::Unindent(padLeft);
+        ImGui::Dummy(ImVec2(0.0f, padBottom));
         ImGui::PopTextWrapPos();
         ImGui::EndGroup();
 
         const ImVec2 itemMin = ImGui::GetItemRectMin();
         const ImVec2 itemMax = ImGui::GetItemRectMax();
         const ImVec2 pMin(startScreen.x, itemMin.y);
-        const ImVec2 pMax(startScreen.x + cardW, itemMax.y);
+        ImVec2 pMax(startScreen.x + cardW, itemMax.y);
+        if (style.height.has_value() || style.minHeight.has_value()) {
+            const float targetH = applyDimConstraints(style.height.value_or(0.0f), style.minHeight, style.maxHeight);
+            pMax.y = std::max(pMax.y, pMin.y + targetH);
+        }
 
         const float rounding = style.cornerRadius.value_or(style.childRounding.value_or(10.0f));
         const ImU32 bgCol = style.bgColor.has_value()
@@ -893,16 +1138,25 @@ void ImGuiRenderer::renderBuiltInElement(
     }
 
     if (tag == "NavigationSplitView") {
-        const float sideW = static_cast<float>(SafeAttributes::parseNonNegativeExtent(
-            node.attribute("sidebarWidth").value_or("220"), 220.0, ctx.diagnostics, node.summary(), "sidebarWidth"));
+        const float availW = std::max(240.0f, ImGui::GetContentRegionAvail().x);
+        const float sideW = std::clamp(
+            static_cast<float>(SafeAttributes::parseNonNegativeExtent(
+                node.attribute("sidebarWidth").value_or("220"), 220.0, ctx.diagnostics, node.summary(), "sidebarWidth")),
+            120.0f,
+            std::max(140.0f, availW * 0.6f));
         const FyreNode* sidebar = ctx.findTemplateSlot(node, "sidebar");
         const FyreNode* detail = ctx.findTemplateSlot(node, "detail");
-        if (ImGui::BeginChild("##SplitSidebar", ImVec2(sideW, 0.0f), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+        const std::string sideId = "##SplitSidebar_" + std::to_string(node.id);
+        const std::string detailId = "##SplitDetail_" + std::to_string(node.id);
+        const float h = style.height.value_or(240.0f);
+
+        ImGui::SetNextWindowSizeConstraints(ImVec2(120.0f, -1.0f), ImVec2(std::max(160.0f, availW - 140.0f), FLT_MAX));
+        if (ImGui::BeginChild(sideId.c_str(), ImVec2(sideW, h), ImGuiChildFlags_Borders | ImGuiChildFlags_ResizeX)) {
             if (sidebar != nullptr) renderNode(*sidebar, ctx);
         }
         ImGui::EndChild();
         ImGui::SameLine();
-        if (ImGui::BeginChild("##SplitDetail", ImVec2(0.0f, 0.0f), ImGuiChildFlags_AutoResizeY)) {
+        if (ImGui::BeginChild(detailId.c_str(), ImVec2(0.0f, h), ImGuiChildFlags_Borders)) {
             if (detail != nullptr) {
                 renderNode(*detail, ctx);
             } else {
@@ -944,14 +1198,53 @@ void ImGuiRenderer::renderBuiltInElement(
 
     if (tag == "TabBar" || tag == "TabView") {
         const std::string barId = "##TabBar_" + std::to_string(node.id);
+        std::string controlledSel;
+        if (node.controlState.tag == bridge::ControlStateSchema::Selection && !node.controlState.listValues.empty()) {
+            controlledSel = node.controlState.listValues.front();
+        } else if (const auto sel = node.attribute("selected"); sel.has_value()) {
+            controlledSel = std::string(*sel);
+        } else if (const auto sel = node.attribute("selection"); sel.has_value()) {
+            controlledSel = std::string(*sel);
+        }
+
+        auto& tbState = m_tabStates[node.id];
+        const bool applyControlledNow = !controlledSel.empty()
+            && (!tbState.initialized || controlledSel != tbState.lastControlledValue);
+        if (applyControlledNow) {
+            tbState.lastControlledValue = controlledSel;
+        }
+
+        std::string activeThisFrame;
         if (ImGui::BeginTabBar(barId.c_str())) {
             for (bridge::NodeId cid : node.childIds) {
                 const FyreNode* ch = ctx.findNode(cid);
                 if (ch == nullptr || isTemplateSlotNode(*ch)) continue;
                 if (ch->tagName == "TabItem" || ch->tagName == "Tab") {
+                    NodeIdScopeGuard tabIdGuard(ch->id);
                     const std::string title(ch->attribute("title").value_or(ch->attribute("label").value_or("Tab")));
                     const std::string val(ch->attribute("value").value_or(title));
-                    if (ImGui::BeginTabItem(title.c_str())) {
+                    const std::string tabLabel = title + "###tab_" + std::to_string(ch->id);
+                    ImGuiTabItemFlags tflags = ImGuiTabItemFlags_None;
+                    if (applyControlledNow && val == controlledSel) {
+                        tflags |= ImGuiTabItemFlags_SetSelected;
+                    }
+                    const bool isSelected = ImGui::BeginTabItem(tabLabel.c_str(), nullptr, tflags);
+                    // Record tab item rect in geometry snapshot so tests/DevTools can locate tab headers
+                    if (ctx.geometry != nullptr && !ctx.isLifecycleTemplate) {
+                        const ImVec2 tMin = ImGui::GetItemRectMin();
+                        const ImVec2 tMax = ImGui::GetItemRectMax();
+                        const double tw = std::max(0.0, static_cast<double>(tMax.x - tMin.x));
+                        const double th = std::max(0.0, static_cast<double>(tMax.y - tMin.y));
+                        ctx.geometry->updateNode(
+                            ch->id,
+                            bridge::Rect{static_cast<double>(tMin.x), static_cast<double>(tMin.y), tw, th},
+                            tw > 0.0 && th > 0.0,
+                            ctx.nextZOrder++,
+                            std::nullopt,
+                            title);
+                    }
+                    if (isSelected) {
+                        activeThisFrame = val;
                         for (bridge::NodeId gcid : ch->childIds) {
                             if (const FyreNode* gch = ctx.findNode(gcid); gch != nullptr && !isTemplateSlotNode(*gch)) {
                                 renderNode(*gch, ctx);
@@ -959,16 +1252,26 @@ void ImGuiRenderer::renderBuiltInElement(
                         }
                         ImGui::EndTabItem();
                     }
-                    if (ImGui::IsItemClicked()) {
-                        ctx.dispatchEditControl(node, bridge::ControlState::selection({val}));
-                    }
                 } else {
                     renderNode(*ch, ctx);
                 }
             }
             ImGui::EndTabBar();
         }
-        recordGeometryAndInteractions(node, style, {}, ctx);
+
+        if (!activeThisFrame.empty()) {
+            if (!tbState.initialized) {
+                tbState.activeValue = activeThisFrame;
+                tbState.initialized = true;
+            } else if (activeThisFrame != tbState.activeValue) {
+                tbState.activeValue = activeThisFrame;
+                if (!applyControlledNow || activeThisFrame != controlledSel) {
+                    tbState.lastControlledValue = activeThisFrame;
+                    ctx.dispatchEditControl(node, bridge::ControlState::selection({activeThisFrame}));
+                }
+            }
+        }
+        recordGeometryAndInteractions(node, style, activeThisFrame, ctx);
         return;
     }
 
@@ -1066,9 +1369,11 @@ void ImGuiRenderer::renderBuiltInElement(
     }
 
     if (tag == "Popup" || tag == "Modal" || tag == "Dialog") {
-        const bool isOpen = SafeAttributes::parseExplicitBool(node.attributes, "open", false)
-            || SafeAttributes::parseExplicitBool(node.attributes, "isPresented", false)
-            || (node.controlState.tag == bridge::ControlStateSchema::Checked && node.controlState.checkedValue);
+        const bool hasOpenAttr = SafeAttributes::parseExplicitBool(node.attributes, "open", false);
+        const bool hasIsPresentedAttr = SafeAttributes::parseExplicitBool(node.attributes, "isPresented", false);
+        const bool hasControlChecked = (node.controlState.tag == bridge::ControlStateSchema::Checked
+                                        && node.controlState.checkedValue);
+        const bool isOpen = hasOpenAttr || hasIsPresentedAttr || hasControlChecked;
         if (isOpen) {
             const std::string title(node.attribute("title").value_or("Dialog"));
             const std::string popupId = title + "##Modal_" + std::to_string(node.id);
@@ -1079,10 +1384,23 @@ void ImGuiRenderer::renderBuiltInElement(
                     ImGui::TextWrapped("%s", std::string(*msg).c_str());
                 }
                 renderChildrenList(false, 6.0f);
+                ImGui::Dummy(ImVec2(0.0f, 4.0f));
+                if (ImGui::Button("Close")) {
+                    openFlag = false;
+                    ImGui::CloseCurrentPopup();
+                }
                 ImGui::EndPopup();
             }
             if (!openFlag) {
-                ctx.dispatchAttributeMutation(node, "open", "false", "openChanged", "{\"value\":false}");
+                if (hasIsPresentedAttr) {
+                    ctx.dispatchAttributeMutation(node, "isPresented", "false", "isPresentedChanged", "{\"value\":false}");
+                }
+                if (hasOpenAttr) {
+                    ctx.dispatchAttributeMutation(node, "open", "false", "openChanged", "{\"value\":false}");
+                }
+                if (hasControlChecked) {
+                    ctx.dispatchEditControl(node, bridge::ControlState::checked(false));
+                }
             }
         }
         return;
@@ -1119,7 +1437,21 @@ void ImGuiRenderer::renderBuiltInElement(
     }
 
     // ---- Typography & Display ----
-    if (tag == "Text" || tag == "Markdown") {
+    if (tag == "Markdown") {
+        std::string text = ctx.collectText(node);
+        if (text.empty() && node.attribute("content").has_value()) {
+            text = std::string(*node.attribute("content"));
+        }
+        if (style.lineLimit.has_value()) {
+            text = truncateLineLimit(text, *style.lineLimit);
+        }
+        detail::renderMarkdownBlock(text, style, ctx);
+        drawTextDecorations(style);
+        recordGeometryAndInteractions(node, style, text, ctx);
+        return;
+    }
+
+    if (tag == "Text") {
         std::string text = ctx.collectText(node);
         if (text.empty() && node.attribute("content").has_value()) {
             text = std::string(*node.attribute("content"));
@@ -1136,17 +1468,28 @@ void ImGuiRenderer::renderBuiltInElement(
                 }
             }
         }
-        if (style.wrapText || tag == "Markdown" || text.size() > 64) {
+        if (style.lineLimit.has_value()) {
+            text = truncateLineLimit(text, *style.lineLimit);
+        }
+        const std::string_view alignSpec = !style.textAlign.empty() ? std::string_view(style.textAlign) : std::string_view(style.alignment);
+        if (!alignSpec.empty()) {
+            applyHorizontalAlignment(ImGui::CalcTextSize(text.c_str()).x, alignSpec);
+        }
+        if (style.wrapText || text.size() > 56) {
             ImGui::TextWrapped("%s", text.c_str());
         } else {
             ImGui::TextUnformatted(text.c_str());
         }
+        drawTextDecorations(style);
         recordGeometryAndInteractions(node, style, text, ctx);
         return;
     }
 
     if (tag == "Heading" || tag == "Title") {
-        const std::string text = ctx.collectText(node);
+        std::string text = ctx.collectText(node);
+        if (style.lineLimit.has_value()) {
+            text = truncateLineLimit(text, *style.lineLimit);
+        }
         int level = 1;
         if (const auto lv = node.attribute("level"); lv.has_value()) {
             level = std::clamp(
@@ -1154,11 +1497,19 @@ void ImGuiRenderer::renderBuiltInElement(
                 1,
                 6);
         }
-        const float base = ImGui::GetFontSize();
-        const float scale = (level == 1) ? 1.55f : (level == 2 ? 1.30f : (level == 3 ? 1.15f : 1.05f));
+        const float base = ImGui::GetStyle().FontSizeBase;
+        const float scale = (level == 1) ? 1.50f : (level == 2 ? 1.28f : (level == 3 ? 1.14f : 1.05f));
         const float targetSz = style.fontSize.value_or(base * scale);
-        ImGui::PushFont(nullptr, targetSz);
+        ImFont* headingFont = (style.italic && ctx.uiFonts.boldItalic != nullptr)
+            ? ctx.uiFonts.boldItalic
+            : (ctx.uiFonts.bold != nullptr ? ctx.uiFonts.bold : nullptr);
+        ImGui::PushFont(headingFont, targetSz);
+        const std::string_view alignSpec = !style.textAlign.empty() ? std::string_view(style.textAlign) : std::string_view(style.alignment);
+        if (!alignSpec.empty()) {
+            applyHorizontalAlignment(ImGui::CalcTextSize(text.c_str()).x, alignSpec);
+        }
         ImGui::TextWrapped("%s", text.c_str());
+        drawTextDecorations(style);
         ImGui::PopFont();
         recordGeometryAndInteractions(node, style, text, ctx);
         return;
@@ -1169,6 +1520,7 @@ void ImGuiRenderer::renderBuiltInElement(
         const std::string title(node.attribute("title").value_or(ctx.collectText(node)));
         const std::string combined = icon.empty() ? title : ("[" + icon + "] " + title);
         ImGui::TextUnformatted(combined.c_str());
+        drawTextDecorations(style);
         recordGeometryAndInteractions(node, style, combined, ctx);
         return;
     }
@@ -1176,20 +1528,23 @@ void ImGuiRenderer::renderBuiltInElement(
     if (tag == "Badge") {
         const std::string text(node.attribute("text").value_or(ctx.collectText(node)));
         const std::string variant = SafeAttributes::toLowerAscii(node.attribute("variant").value_or("accent"));
-        ImU32 bg = IM_COL32(249, 115, 22, 225);
+        ImU32 bg = IM_COL32(249, 115, 22, 230);
         ImU32 fg = IM_COL32(255, 255, 255, 255);
-        if (variant == "success" || variant == "green") bg = IM_COL32(22, 163, 74, 225);
-        else if (variant == "warning" || variant == "amber") { bg = IM_COL32(234, 179, 8, 235); fg = IM_COL32(15, 23, 42, 255); }
-        else if (variant == "danger" || variant == "destructive" || variant == "error") bg = IM_COL32(220, 38, 38, 225);
-        else if (variant == "info" || variant == "blue") bg = IM_COL32(37, 99, 235, 225);
-        else if (variant == "neutral" || variant == "muted") bg = IM_COL32(71, 85, 105, 225);
+        if (variant == "success" || variant == "green") bg = IM_COL32(22, 163, 74, 230);
+        else if (variant == "warning" || variant == "amber") { bg = IM_COL32(234, 179, 8, 240); fg = IM_COL32(15, 23, 42, 255); }
+        else if (variant == "danger" || variant == "destructive" || variant == "error") bg = IM_COL32(220, 38, 38, 230);
+        else if (variant == "info" || variant == "blue") bg = IM_COL32(37, 99, 235, 230);
+        else if (variant == "neutral" || variant == "muted") bg = IM_COL32(71, 85, 105, 230);
         if (style.bgColor.has_value()) bg = toImU32(*style.bgColor);
         if (style.textColor.has_value()) fg = toImU32(*style.textColor);
 
         const ImVec2 tsz = ImGui::CalcTextSize(text.c_str());
-        const ImVec2 pad(8.0f, 3.0f);
-        const ImVec2 pos = ImGui::GetCursorScreenPos();
+        const ImVec2 pad(9.0f, 3.5f);
         const ImVec2 sz(tsz.x + pad.x * 2.0f, tsz.y + pad.y * 2.0f);
+        if (!style.alignment.empty()) {
+            applyHorizontalAlignment(sz.x, style.alignment);
+        }
+        const ImVec2 pos = ImGui::GetCursorScreenPos();
         ImDrawList* dl = ImGui::GetWindowDrawList();
         dl->AddRectFilled(pos, ImVec2(pos.x + sz.x, pos.y + sz.y), bg, style.cornerRadius.value_or(sz.y * 0.5f));
         dl->AddText(ImVec2(pos.x + pad.x, pos.y + pad.y), fg, text.c_str());
@@ -1202,7 +1557,7 @@ void ImGuiRenderer::renderBuiltInElement(
         const std::string title(node.attribute("title").value_or("Content Unavailable"));
         const std::string desc(node.attribute("description").value_or(ctx.collectText(node)));
         ImGui::BeginGroup();
-        ImGui::PushFont(nullptr, ImGui::GetFontSize() * 1.25f);
+        ImGui::PushFont(ctx.uiFonts.bold, ImGui::GetStyle().FontSizeBase * 1.20f);
         ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.28f, 1.0f), "%s", title.c_str());
         ImGui::PopFont();
         if (!desc.empty()) {
@@ -1228,21 +1583,32 @@ void ImGuiRenderer::renderBuiltInElement(
         StyleScopeGuard btnGuard;
         if (!style.buttonColor.has_value()) {
             if (variant == "primary" || variant == "accent") {
-                btnGuard.pushCol(ImGuiCol_Button, {0.95f, 0.42f, 0.10f, 1.0f});
-                btnGuard.pushCol(ImGuiCol_ButtonHovered, {0.98f, 0.52f, 0.18f, 1.0f});
-                btnGuard.pushCol(ImGuiCol_ButtonActive, {0.82f, 0.34f, 0.08f, 1.0f});
+                const RgbaColor ac = style.accentColor.value_or(RgbaColor{0.95f, 0.42f, 0.10f, 1.0f});
+                btnGuard.pushCol(ImGuiCol_Button, ac);
+                btnGuard.pushCol(ImGuiCol_ButtonHovered, {std::min(1.0f, ac.r + 0.06f), std::min(1.0f, ac.g + 0.08f), std::min(1.0f, ac.b + 0.08f), 1.0f});
+                btnGuard.pushCol(ImGuiCol_ButtonActive, {std::max(0.0f, ac.r - 0.10f), std::max(0.0f, ac.g - 0.08f), std::max(0.0f, ac.b - 0.04f), 1.0f});
+                if (!style.textColor.has_value()) {
+                    btnGuard.pushCol(ImGuiCol_Text, {1.0f, 1.0f, 1.0f, 1.0f});
+                }
             } else if (variant == "destructive" || variant == "danger") {
                 btnGuard.pushCol(ImGuiCol_Button, {0.82f, 0.20f, 0.22f, 1.0f});
                 btnGuard.pushCol(ImGuiCol_ButtonHovered, {0.92f, 0.28f, 0.28f, 1.0f});
                 btnGuard.pushCol(ImGuiCol_ButtonActive, {0.68f, 0.16f, 0.18f, 1.0f});
+                if (!style.textColor.has_value()) {
+                    btnGuard.pushCol(ImGuiCol_Text, {1.0f, 1.0f, 1.0f, 1.0f});
+                }
             } else if (variant == "plain" || variant == "ghost") {
                 btnGuard.pushCol(ImGuiCol_Button, {0.0f, 0.0f, 0.0f, 0.0f});
             }
         }
 
-        const ImVec2 btnSize(
-            style.fillWidth ? -FLT_MIN : style.width.value_or(0.0f),
-            style.height.value_or(0.0f));
+        const float reqW = style.fillWidth ? -FLT_MIN : style.width.value_or(0.0f);
+        const float reqH = style.height.value_or(0.0f);
+        if (!style.alignment.empty() && reqW >= 0.0f) {
+            const float estW = (reqW > 0.0f) ? reqW : (ImGui::CalcTextSize(label.c_str()).x + ImGui::GetStyle().FramePadding.x * 2.0f);
+            applyHorizontalAlignment(estW, style.alignment);
+        }
+        const ImVec2 btnSize(reqW, reqH);
         const bool clicked = (tag == "SmallButton")
             ? ImGui::SmallButton(label.c_str())
             : ImGui::Button(label.c_str(), btnSize);
@@ -1296,13 +1662,28 @@ void ImGuiRenderer::renderBuiltInElement(
     }
 
     // ---- Form Controls ----
-    if (tag == "Checkbox" || tag == "Toggle" || tag == "Switch") {
+    if (tag == "Checkbox") {
         const std::string label(node.attribute("label").value_or(ctx.collectText(node)));
         bool checked = (node.controlState.tag == bridge::ControlStateSchema::Checked)
             ? node.controlState.checkedValue
             : (SafeAttributes::parseExplicitBool(node.attributes, "checked", false)
                || SafeAttributes::parseExplicitBool(node.attributes, "isOn", false));
         if (ImGui::Checkbox(label.c_str(), &checked)) {
+            ctx.dispatchEditControl(node, bridge::ControlState::checked(checked));
+        }
+        recordGeometryAndInteractions(node, style, label, ctx);
+        return;
+    }
+
+    if (tag == "Toggle" || tag == "Switch") {
+        const std::string label(node.attribute("label").value_or(ctx.collectText(node)));
+        bool checked = (node.controlState.tag == bridge::ControlStateSchema::Checked)
+            ? node.controlState.checkedValue
+            : (SafeAttributes::parseExplicitBool(node.attributes, "isOn", false)
+               || SafeAttributes::parseExplicitBool(node.attributes, "checked", false));
+        auto [it, inserted] = m_toggleAnim.try_emplace(node.id, checked ? 1.0f : 0.0f);
+        const std::string swId = "##toggle_" + std::to_string(node.id);
+        if (detail::renderToggleSwitch(swId.c_str(), label, checked, it->second, style, ctx)) {
             ctx.dispatchEditControl(node, bridge::ControlState::checked(checked));
         }
         recordGeometryAndInteractions(node, style, label, ctx);
@@ -1335,11 +1716,15 @@ void ImGuiRenderer::renderBuiltInElement(
             : SafeAttributes::parseFiniteDouble(node.attribute("value").value_or("0"), range.min, ctx.diagnostics, node.summary(), "value");
         const double step = SafeAttributes::parseNonNegativeExtent(node.attribute("step").value_or("1"), 1.0, ctx.diagnostics, node.summary(), "step");
 
-        if (style.width.has_value()) ImGui::SetNextItemWidth(*style.width);
+        ImGui::SetNextItemWidth(detail::computeLabeledItemWidth(label, style.width));
         bool changed = false;
         if (tag == "SliderInt") {
-            int iv = static_cast<int>(std::lround(val));
-            if (ImGui::SliderInt(label.c_str(), &iv, static_cast<int>(range.min), static_cast<int>(range.max))) {
+            constexpr double kMinInt = static_cast<double>(std::numeric_limits<int>::min() / 2);
+            constexpr double kMaxInt = static_cast<double>(std::numeric_limits<int>::max() / 2);
+            const int iMin = static_cast<int>(std::lround(std::clamp(range.min, kMinInt, kMaxInt)));
+            const int iMax = static_cast<int>(std::lround(std::clamp(range.max, static_cast<double>(iMin), kMaxInt)));
+            int iv = static_cast<int>(std::lround(std::clamp(val, static_cast<double>(iMin), static_cast<double>(iMax))));
+            if (ImGui::SliderInt(label.c_str(), &iv, iMin, iMax)) {
                 val = static_cast<double>(iv);
                 changed = true;
             }
@@ -1380,9 +1765,10 @@ void ImGuiRenderer::renderBuiltInElement(
             : std::string(node.attribute("value").value_or(node.attribute("selection").value_or(
                   options.empty() ? "" : options.front())));
 
-        if (style.width.has_value()) ImGui::SetNextItemWidth(*style.width);
+        const float itemW = detail::computeLabeledItemWidth(label, style.width);
+        ImGui::SetNextItemWidth(itemW);
         if (tag == "ListBox") {
-            if (ImGui::BeginListBox(label.c_str(), ImVec2(style.width.value_or(0.0f), style.height.value_or(96.0f)))) {
+            if (ImGui::BeginListBox(label.c_str(), ImVec2(itemW, style.height.value_or(96.0f)))) {
                 for (const auto& opt : options) {
                     const bool selected = (opt == current);
                     if (ImGui::Selectable(opt.c_str(), selected)) {
@@ -1415,27 +1801,37 @@ void ImGuiRenderer::renderBuiltInElement(
             ? node.controlState.textValue
             : std::string(node.attribute("value").value_or(""));
 
+        const std::string displayLabel = label.empty() ? ("##input_" + std::to_string(node.id)) : label;
+        const ImGuiID widgetId = ImGui::GetID(displayLabel.c_str());
+        const bool isActive = (ImGui::GetActiveID() == widgetId);
+
         auto& bufStr = m_textBuffers[node.id];
-        if (!ImGui::IsItemActive() && bufStr != authoritative) {
+        if (!isActive && bufStr != authoritative) {
             bufStr = authoritative;
         }
-        char buf[1024];
-        std::strncpy(buf, bufStr.c_str(), sizeof(buf) - 1);
-        buf[sizeof(buf) - 1] = '\0';
 
-        if (style.width.has_value()) ImGui::SetNextItemWidth(*style.width);
-        const std::string displayLabel = label.empty() ? ("##input_" + std::to_string(node.id)) : label;
+        const float fieldW = detail::computeLabeledItemWidth(label, style.width);
         bool changed = false;
         if (tag == "TextEditor") {
-            const float h = style.height.value_or(100.0f);
-            changed = ImGui::InputTextMultiline(displayLabel.c_str(), buf, sizeof(buf), ImVec2(style.width.value_or(-FLT_MIN), h));
+            float h = 100.0f;
+            if (style.height.has_value()) {
+                h = *style.height;
+            } else if (const auto hAttr = node.attribute("height"); hAttr.has_value()) {
+                h = static_cast<float>(SafeAttributes::parseNonNegativeExtent(*hAttr, 100.0, ctx.diagnostics, node.summary(), "height"));
+            } else if (const auto rowsAttr = node.attribute("rows"); rowsAttr.has_value()) {
+                const double rows = std::clamp(SafeAttributes::parseFiniteDouble(*rowsAttr, 4.0, ctx.diagnostics, node.summary(), "rows"), 1.0, 64.0);
+                h = static_cast<float>(rows) * ImGui::GetTextLineHeight() + ImGui::GetStyle().FramePadding.y * 2.0f + 4.0f;
+            }
+            h = applyDimConstraints(std::max(36.0f, h), style.minHeight, style.maxHeight);
+            changed = detail::inputTextMultilineStdString(displayLabel.c_str(), bufStr, ImVec2(fieldW, h));
         } else if (tag == "SecureField") {
-            changed = ImGui::InputTextWithHint(displayLabel.c_str(), placeholder.c_str(), buf, sizeof(buf), ImGuiInputTextFlags_Password);
+            ImGui::SetNextItemWidth(fieldW);
+            changed = detail::inputTextWithHintStdString(displayLabel.c_str(), placeholder.c_str(), bufStr, ImGuiInputTextFlags_Password);
         } else {
-            changed = ImGui::InputTextWithHint(displayLabel.c_str(), placeholder.c_str(), buf, sizeof(buf));
+            ImGui::SetNextItemWidth(fieldW);
+            changed = detail::inputTextWithHintStdString(displayLabel.c_str(), placeholder.c_str(), bufStr);
         }
         if (changed) {
-            bufStr = buf;
             ctx.dispatchEditControl(node, bridge::ControlState::text(bufStr));
         }
         recordGeometryAndInteractions(node, style, bufStr, ctx);
@@ -1447,32 +1843,34 @@ void ImGuiRenderer::renderBuiltInElement(
         const std::string rawColor = (node.controlState.tag == bridge::ControlStateSchema::Color)
             ? node.controlState.textValue
             : std::string(node.attribute("value").value_or(node.attribute("color").value_or("#f97316")));
-        const RgbaColor parsed = ImGuiModifierParser::parseColor(rawColor).value_or(RgbaColor{0.98f, 0.45f, 0.09f, 1.0f});
-        float col[4] = {parsed.r, parsed.g, parsed.b, parsed.a};
-        if (ImGui::ColorEdit4(label.c_str(), col)) {
-            ctx.dispatchEditControl(node, bridge::ControlState::color(rgbaToHex(col)));
+
+        auto& cbuf = m_colorBuffers[node.id];
+        if (cbuf.lastSyncedHex != rawColor) {
+            const RgbaColor parsed = ImGuiModifierParser::parseColor(rawColor).value_or(RgbaColor{0.98f, 0.45f, 0.09f, 1.0f});
+            cbuf.rgba = {parsed.r, parsed.g, parsed.b, parsed.a};
+            cbuf.lastSyncedHex = rawColor;
         }
-        recordGeometryAndInteractions(node, style, rawColor, ctx);
+
+        ImGui::SetNextItemWidth(detail::computeLabeledItemWidth(label, style.width));
+        if (ImGui::ColorEdit4(label.c_str(), cbuf.rgba.data(), ImGuiColorEditFlags_AlphaBar | ImGuiColorEditFlags_AlphaPreviewHalf)) {
+            const std::string newHex = detail::rgbaToHexPreservingAlpha(cbuf.rgba.data());
+            cbuf.lastSyncedHex = newHex;
+            ctx.dispatchEditControl(node, bridge::ControlState::color(newHex));
+        }
+        recordGeometryAndInteractions(node, style, cbuf.lastSyncedHex, ctx);
         return;
     }
 
     if (tag == "DatePicker" || tag == "MultiDatePicker") {
-        const std::string label(node.attribute("label").value_or("Date"));
-        const std::string iso = (node.controlState.tag == bridge::ControlStateSchema::Date)
-            ? node.controlState.textValue
-            : std::string(node.attribute("value").value_or("2026-12-13"));
-        char buf[64];
-        std::strncpy(buf, iso.c_str(), sizeof(buf) - 1);
-        buf[sizeof(buf) - 1] = '\0';
-        if (style.width.has_value()) ImGui::SetNextItemWidth(*style.width);
-        if (ImGui::InputText(label.c_str(), buf, sizeof(buf))) {
-            if (tag == "MultiDatePicker") {
-                ctx.dispatchEditControl(node, bridge::ControlState::multiDate(parseOptionCsv(buf)));
-            } else {
-                ctx.dispatchEditControl(node, bridge::ControlState::date(buf));
-            }
-        }
-        recordGeometryAndInteractions(node, style, iso, ctx);
+        const bool isMulti = (tag == "MultiDatePicker");
+        const std::string rendered = detail::renderDatePickerControl(
+            node,
+            style,
+            ctx,
+            isMulti,
+            m_textBuffers[node.id],
+            m_datePopupStates[node.id]);
+        recordGeometryAndInteractions(node, style, rendered, ctx);
         return;
     }
 
@@ -1484,13 +1882,14 @@ void ImGuiRenderer::renderBuiltInElement(
         const double rawVal = (node.controlState.tag == bridge::ControlStateSchema::Numeric)
             ? node.controlState.numericValue
             : SafeAttributes::parseFiniteDouble(node.attribute("value").value_or("0.5"), 0.5, ctx.diagnostics, node.summary(), "value");
-        float fraction = indeterminate
+        const float fraction = indeterminate
             ? (ctx.reducedMotion ? 0.5f : static_cast<float>(0.5 + 0.45 * std::sin(ctx.timeSeconds * 3.0f)))
             : std::clamp(static_cast<float>(rawVal / total), 0.0f, 1.0f);
         const std::string overlay(node.attribute("overlay").value_or(node.attribute("label").value_or("")));
+        const float barW = style.width.value_or(std::max(60.0f, ImGui::GetContentRegionAvail().x));
         ImGui::ProgressBar(
             fraction,
-            ImVec2(style.width.value_or(-FLT_MIN), style.height.value_or(0.0f)),
+            ImVec2(barW, style.height.value_or(0.0f)),
             overlay.empty() ? nullptr : overlay.c_str());
         recordGeometryAndInteractions(node, style, overlay, ctx);
         return;
@@ -1510,7 +1909,7 @@ void ImGuiRenderer::renderBuiltInElement(
         const float aMin = 2.35619f;
         const float aMax = 7.06858f;
         dl->PathArcTo(center, r, aMin, aMax, 28);
-        dl->PathStroke(IM_COL32(55, 65, 85, 220), 0, 7.0f);
+        dl->PathStroke(ctx.darkMode ? IM_COL32(55, 65, 85, 220) : IM_COL32(203, 213, 225, 240), 0, 7.0f);
         dl->PathArcTo(center, r, aMin, aMin + (aMax - aMin) * t, 28);
         const ImU32 accent = style.accentColor.has_value() ? toImU32(*style.accentColor) : IM_COL32(249, 115, 22, 255);
         dl->PathStroke(accent, 0, 7.0f);
@@ -1518,9 +1917,15 @@ void ImGuiRenderer::renderBuiltInElement(
         char valBuf[32];
         std::snprintf(valBuf, sizeof(valBuf), "%.0f%%", static_cast<double>(t * 100.0f));
         const ImVec2 tsz = ImGui::CalcTextSize(valBuf);
-        dl->AddText(ImVec2(center.x - tsz.x * 0.5f, center.y - tsz.y * 0.5f), IM_COL32(240, 244, 252, 255), valBuf);
+        dl->AddText(
+            ImVec2(center.x - tsz.x * 0.5f, center.y - tsz.y * 0.5f),
+            ctx.darkMode ? IM_COL32(240, 244, 252, 255) : IM_COL32(15, 23, 42, 255),
+            valBuf);
         const ImVec2 lsz = ImGui::CalcTextSize(lbl.c_str());
-        dl->AddText(ImVec2(center.x - lsz.x * 0.5f, center.y + r * 0.65f), IM_COL32(156, 168, 188, 255), lbl.c_str());
+        dl->AddText(
+            ImVec2(center.x - lsz.x * 0.5f, center.y + r * 0.65f),
+            ctx.darkMode ? IM_COL32(156, 168, 188, 255) : IM_COL32(71, 85, 105, 255),
+            lbl.c_str());
         ImGui::Dummy(ImVec2((r + 8.0f) * 2.0f, (r + 12.0f) * 2.0f));
         recordGeometryAndInteractions(node, style, lbl, ctx);
         return;
@@ -1533,11 +1938,13 @@ void ImGuiRenderer::renderBuiltInElement(
         const ImVec2 center(pos.x + radius + 4.0f, pos.y + radius + 4.0f);
         ImDrawList* dl = ImGui::GetWindowDrawList();
         const float start = ctx.reducedMotion ? 0.0f : (ctx.timeSeconds * 4.5f);
+        const ImU32 spinCol = style.accentColor.has_value() ? toImU32(*style.accentColor) : IM_COL32(56, 189, 248, 255);
         dl->PathArcTo(center, radius, start, start + 4.2f, 20);
-        dl->PathStroke(IM_COL32(56, 189, 248, 255), 0, 3.0f);
+        dl->PathStroke(spinCol, 0, 3.0f);
         ImGui::Dummy(ImVec2((radius + 4.0f) * 2.0f, (radius + 4.0f) * 2.0f));
         if (const auto lbl = node.attribute("label"); lbl.has_value() && !lbl->empty()) {
             ImGui::SameLine();
+            ImGui::AlignTextToFramePadding();
             ImGui::TextUnformatted(std::string(*lbl).c_str());
         }
         recordGeometryAndInteractions(node, style, "Loading", ctx);
@@ -1554,12 +1961,17 @@ void ImGuiRenderer::renderBuiltInElement(
         const float h = style.height.value_or(
             static_cast<float>(SafeAttributes::parseNonNegativeExtent(
                 node.attribute("height").value_or(tag == "Sparkline" ? "44" : "80"), 64.0, ctx.diagnostics, node.summary(), "height")));
-        const float w = style.width.value_or(std::max(120.0f, ImGui::GetContentRegionAvail().x));
+        const float availW = std::max(80.0f, ImGui::GetContentRegionAvail().x);
 
         if (tag == "Sparkline") {
+            const float w = style.width.has_value() ? std::min(*style.width, availW) : availW;
             const ImVec2 pos = ImGui::GetCursorScreenPos();
             ImDrawList* dl = ImGui::GetWindowDrawList();
-            dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), IM_COL32(18, 24, 36, 220), 6.0f);
+            dl->AddRectFilled(
+                pos,
+                ImVec2(pos.x + w, pos.y + h),
+                ctx.darkMode ? IM_COL32(18, 24, 36, 220) : IM_COL32(236, 241, 248, 255),
+                6.0f);
             float mn = *std::min_element(vals.begin(), vals.end());
             float mx = *std::max_element(vals.begin(), vals.end());
             if (mx - mn < 1e-4f) mx = mn + 1.0f;
@@ -1573,26 +1985,33 @@ void ImGuiRenderer::renderBuiltInElement(
             const ImU32 lineCol = style.accentColor.has_value() ? toImU32(*style.accentColor) : IM_COL32(56, 189, 248, 255);
             dl->AddPolyline(pts.data(), static_cast<int>(pts.size()), lineCol, 0, 2.0f);
             ImGui::Dummy(ImVec2(w, h));
-        } else if (tag == "PlotHistogram") {
-            ImGui::PlotHistogram(
-                lbl.c_str(),
-                vals.data(),
-                static_cast<int>(vals.size()),
-                0,
-                overlay.empty() ? nullptr : overlay.c_str(),
-                FLT_MAX,
-                FLT_MAX,
-                ImVec2(w, h));
         } else {
-            ImGui::PlotLines(
-                lbl.c_str(),
-                vals.data(),
-                static_cast<int>(vals.size()),
-                0,
-                overlay.empty() ? nullptr : overlay.c_str(),
-                FLT_MAX,
-                FLT_MAX,
-                ImVec2(w, h));
+            // Reserve label width so right-side plot labels never clip past Card padding!
+            const float labelExtra = lbl.empty() ? 0.0f : (ImGui::CalcTextSize(lbl.c_str()).x + ImGui::GetStyle().ItemInnerSpacing.x + 4.0f);
+            const float plotW = style.width.has_value()
+                ? std::min(*style.width, std::max(60.0f, availW - labelExtra))
+                : std::max(60.0f, availW - labelExtra);
+            if (tag == "PlotHistogram") {
+                ImGui::PlotHistogram(
+                    lbl.c_str(),
+                    vals.data(),
+                    static_cast<int>(vals.size()),
+                    0,
+                    overlay.empty() ? nullptr : overlay.c_str(),
+                    FLT_MAX,
+                    FLT_MAX,
+                    ImVec2(plotW, h));
+            } else {
+                ImGui::PlotLines(
+                    lbl.c_str(),
+                    vals.data(),
+                    static_cast<int>(vals.size()),
+                    0,
+                    overlay.empty() ? nullptr : overlay.c_str(),
+                    FLT_MAX,
+                    FLT_MAX,
+                    ImVec2(plotW, h));
+            }
         }
         recordGeometryAndInteractions(node, style, lbl, ctx);
         return;
@@ -1600,10 +2019,33 @@ void ImGuiRenderer::renderBuiltInElement(
 
     // ---- Vector Primitives & Shapes ----
     if (tag == "Canvas" || tag == "Rectangle" || tag == "RoundedRectangle" || tag == "Circle" || tag == "Capsule") {
-        const float w = style.width.value_or(static_cast<float>(SafeAttributes::parseNonNegativeExtent(
-            node.attribute("width").value_or(tag == "Circle" ? "64" : "120"), 96.0, ctx.diagnostics, node.summary(), "width")));
-        const float h = style.height.value_or(static_cast<float>(SafeAttributes::parseNonNegativeExtent(
-            node.attribute("height").value_or(tag == "Circle" ? "64" : "52"), 52.0, ctx.diagnostics, node.summary(), "height")));
+        const float availW = std::max(40.0f, ImGui::GetContentRegionAvail().x);
+        float w = style.width.value_or(static_cast<float>(SafeAttributes::parseNonNegativeExtent(
+            node.attribute("width").value_or(tag == "Circle" ? "64" : (tag == "Canvas" ? "420" : "120")),
+            96.0,
+            ctx.diagnostics,
+            node.summary(),
+            "width")));
+        float h = style.height.value_or(static_cast<float>(SafeAttributes::parseNonNegativeExtent(
+            node.attribute("height").value_or(tag == "Circle" ? "64" : (tag == "Canvas" ? "130" : "52")),
+            52.0,
+            ctx.diagnostics,
+            node.summary(),
+            "height")));
+        w = applyDimConstraints(style.fillWidth ? availW : std::min(w, availW), style.minWidth, style.maxWidth);
+        h = applyDimConstraints(h, style.minHeight, style.maxHeight);
+
+        if (!style.alignment.empty()) {
+            applyHorizontalAlignment(w, style.alignment);
+        }
+
+        if (tag == "Canvas") {
+            detail::renderCanvasWidget(node, style, ctx, w, h);
+            ImGui::Dummy(ImVec2(w, h));
+            recordGeometryAndInteractions(node, style, "Canvas", ctx);
+            return;
+        }
+
         const ImVec2 pos = ImGui::GetCursorScreenPos();
         ImDrawList* dl = ImGui::GetWindowDrawList();
 
@@ -1620,18 +2062,6 @@ void ImGuiRenderer::renderBuiltInElement(
             const ImVec2 c(pos.x + rad, pos.y + rad);
             dl->AddCircleFilled(c, rad, toImU32(fillC), 32);
             if (strokeC.has_value()) dl->AddCircle(c, rad, toImU32(*strokeC), 32, strokeW);
-        } else if (tag == "Canvas") {
-            dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), IM_COL32(18, 24, 38, 255), 8.0f);
-            dl->AddRect(pos, ImVec2(pos.x + w, pos.y + h), IM_COL32(72, 88, 118, 220), 8.0f, 0, 1.5f);
-            // Draw crisp geometric wave + faceted planes preview inside Canvas
-            const ImVec2 p1(pos.x + 16.0f, pos.y + h - 16.0f);
-            const ImVec2 p2(pos.x + w * 0.45f, pos.y + 18.0f);
-            const ImVec2 p3(pos.x + w * 0.72f, pos.y + h * 0.55f);
-            const ImVec2 p4(pos.x + w - 16.0f, pos.y + 14.0f);
-            dl->AddTriangleFilled(p1, p2, p3, IM_COL32(249, 115, 22, 160));
-            dl->AddTriangleFilled(p2, p4, p3, IM_COL32(56, 189, 248, 160));
-            dl->AddLine(p1, p2, IM_COL32(255, 220, 150, 240), 2.0f);
-            dl->AddLine(p2, p4, IM_COL32(160, 230, 255, 240), 2.0f);
         } else {
             float rounding = 0.0f;
             if (tag == "RoundedRectangle") {
@@ -1650,20 +2080,71 @@ void ImGuiRenderer::renderBuiltInElement(
         return;
     }
 
-    // ---- Media & Fonts ----
+    // ---- Media & Fonts (applying ALL 5 VSS §11 Image Modifiers!) ----
     if (tag == "Image" || tag == "AsyncImage") {
         const std::string src(node.attribute("src").value_or(node.attribute("url").value_or("")));
         const std::string alt(node.attribute("alt").value_or("Image"));
-        const float w = style.width.value_or(static_cast<float>(SafeAttributes::parseNonNegativeExtent(
-            node.attribute("width").value_or("160"), 160.0, ctx.diagnostics, node.summary(), "width")));
-        const float h = style.height.value_or(static_cast<float>(SafeAttributes::parseNonNegativeExtent(
-            node.attribute("height").value_or("96"), 96.0, ctx.diagnostics, node.summary(), "height")));
+        const float availW = std::max(40.0f, ImGui::GetContentRegionAvail().x);
+        const bool hasExplicitW = style.width.has_value() || node.attribute("width").has_value();
+        const bool hasExplicitH = style.height.has_value() || node.attribute("height").has_value();
+
+        float w = style.width.value_or(
+            node.attribute("width").has_value()
+                ? static_cast<float>(SafeAttributes::parseNonNegativeExtent(*node.attribute("width"), 160.0, ctx.diagnostics, node.summary(), "width"))
+                : 160.0f);
+        float h = style.height.value_or(
+            node.attribute("height").has_value()
+                ? static_cast<float>(SafeAttributes::parseNonNegativeExtent(*node.attribute("height"), 96.0, ctx.diagnostics, node.summary(), "height"))
+                : 96.0f);
 
         ImageLoadResult res;
         if (ctx.imageLoader != nullptr && !src.empty()) {
-            res = ctx.imageLoader->load(src, node.summary());
+            res = (tag == "AsyncImage")
+                ? ctx.imageLoader->loadAsync(src, node.summary())
+                : ctx.imageLoader->load(src, node.summary());
         } else {
             res.phase = AsyncImagePhase::Failure;
+        }
+
+        // Apply VSS §11 Image modifiers: resizable(), aspectRatio(), imageScale(), imageTint(), imageBorder()
+        if (res.phase == AsyncImagePhase::Success && res.image && res.image->valid()) {
+            if (!hasExplicitW && !hasExplicitH) {
+                if (style.resizable || style.fillWidth) {
+                    w = availW;
+                    const float naturalAspect = static_cast<float>(res.image->width) / static_cast<float>(std::max(1, res.image->height));
+                    h = w / std::max(0.01f, naturalAspect);
+                } else {
+                    w = std::min(availW, static_cast<float>(res.image->width));
+                    h = static_cast<float>(res.image->height) * (w / static_cast<float>(std::max(1, res.image->width)));
+                }
+            } else if (style.resizable && style.fillWidth) {
+                w = availW;
+            }
+        }
+        if (style.aspectRatio.has_value() && *style.aspectRatio > 0.0f) {
+            const float ratio = *style.aspectRatio;
+            if (hasExplicitW && !hasExplicitH) {
+                h = w / ratio;
+            } else if (!hasExplicitW && hasExplicitH) {
+                w = h * ratio;
+            } else {
+                // Fit within (w, h) preserving requested aspectRatio
+                if (w / std::max(1.0f, h) > ratio) {
+                    w = h * ratio;
+                } else {
+                    h = w / ratio;
+                }
+            }
+        }
+        if (style.imageScale.has_value() && *style.imageScale > 0.0f) {
+            w *= *style.imageScale;
+            h *= *style.imageScale;
+        }
+        w = applyDimConstraints(std::min(w, availW), style.minWidth, style.maxWidth);
+        h = applyDimConstraints(std::max(8.0f, h), style.minHeight, style.maxHeight);
+
+        if (!style.alignment.empty()) {
+            applyHorizontalAlignment(w, style.alignment);
         }
 
         if (res.phase == AsyncImagePhase::Success && res.image && res.image->valid()) {
@@ -1672,13 +2153,34 @@ void ImGuiRenderer::renderBuiltInElement(
                 texId = ctx.textureUploader(*res.image);
                 res.image->gpuTextureId = static_cast<uint64_t>(texId);
             }
+            const ImVec2 imgPos = ImGui::GetCursorScreenPos();
             if (texId != ImTextureID_Invalid) {
-                ImGui::Image(ImTextureRef(texId), ImVec2(w, h));
+                const ImVec4 tintCol = style.imageTint.has_value()
+                    ? toImVec4(*style.imageTint)
+                    : ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
+                ImGui::ImageWithBg(
+                    ImTextureRef(texId),
+                    ImVec2(w, h),
+                    ImVec2(0.0f, 0.0f),
+                    ImVec2(1.0f, 1.0f),
+                    ImVec4(0.0f, 0.0f, 0.0f, 0.0f),
+                    tintCol);
             } else {
-                const ImVec2 pos = ImGui::GetCursorScreenPos();
-                ImGui::GetWindowDrawList()->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), IM_COL32(36, 56, 84, 255), 6.0f);
-                ImGui::GetWindowDrawList()->AddText(ImVec2(pos.x + 8.0f, pos.y + 8.0f), IM_COL32(230, 240, 255, 255), alt.c_str());
+                const ImU32 fallbackFill = style.imageTint.has_value()
+                    ? toImU32(*style.imageTint)
+                    : IM_COL32(36, 56, 84, 255);
+                ImGui::GetWindowDrawList()->AddRectFilled(imgPos, ImVec2(imgPos.x + w, imgPos.y + h), fallbackFill, style.cornerRadius.value_or(6.0f));
+                ImGui::GetWindowDrawList()->AddText(ImVec2(imgPos.x + 8.0f, imgPos.y + 8.0f), IM_COL32(230, 240, 255, 255), alt.c_str());
                 ImGui::Dummy(ImVec2(w, h));
+            }
+            if (style.imageBorder.has_value()) {
+                ImGui::GetWindowDrawList()->AddRect(
+                    imgPos,
+                    ImVec2(imgPos.x + w, imgPos.y + h),
+                    toImU32(*style.imageBorder),
+                    style.cornerRadius.value_or(0.0f),
+                    0,
+                    style.borderSize.value_or(2.0f));
             }
             if (const FyreNode* succSlot = ctx.findTemplateSlot(node, "phase.success")) {
                 renderNode(*succSlot, ctx);
@@ -1709,17 +2211,74 @@ void ImGuiRenderer::renderBuiltInElement(
         return;
     }
 
-    // ---- Declarative Animations (Honoring reducedMotion — SPEC.md §10.3) ----
+    // ---- Declarative Animations (Honoring duration, offsetX/Y, scale, phases, repeating & reducedMotion) ----
     if (tag == "AnimatedBox" || tag == "PhaseAnimator" || tag == "KeyframeAnimator") {
-        const float phase = ctx.reducedMotion ? 0.0f : (0.5f + 0.5f * std::sin(ctx.timeSeconds * 3.0f));
-        const float offsetX = ctx.reducedMotion ? 0.0f : (phase * 18.0f);
+        const float duration = std::max(
+            0.05f,
+            static_cast<float>(SafeAttributes::parseFiniteDouble(
+                node.attribute("duration").value_or("1.0"), 1.0, ctx.diagnostics, node.summary(), "duration")));
+        const float maxOffsetX = static_cast<float>(SafeAttributes::parseFiniteDouble(
+            node.attribute("offsetX").value_or("36"), 36.0, ctx.diagnostics, node.summary(), "offsetX"));
+        const float maxOffsetY = static_cast<float>(SafeAttributes::parseFiniteDouble(
+            node.attribute("offsetY").value_or("0"), 0.0, ctx.diagnostics, node.summary(), "offsetY"));
+        const float targetScale = std::clamp(
+            static_cast<float>(SafeAttributes::parseFiniteDouble(
+                node.attribute("scale").value_or("1.0"), 1.0, ctx.diagnostics, node.summary(), "scale")),
+            0.5f,
+            2.0f);
+        const bool repeating = SafeAttributes::parseExplicitBool(node.attributes, "repeating", true);
+        const std::string easing = SafeAttributes::toLowerAscii(node.attribute("easing").value_or("ease-in-out"));
+
+        float wave = 0.0f;
+        if (!ctx.reducedMotion) {
+            const float cycles = ctx.timeSeconds / duration;
+            if (!repeating && cycles >= 1.0f) {
+                wave = 1.0f;
+            } else {
+                const float pingPong = 1.0f - std::abs(std::fmod(cycles, 2.0f) - 1.0f); // 0..1..0
+                if (easing == "linear") {
+                    wave = pingPong;
+                } else {
+                    // Smoothstep ease-in-out
+                    wave = pingPong * pingPong * (3.0f - 2.0f * pingPong);
+                }
+            }
+        }
+
+        const float curOffX = ctx.reducedMotion ? 0.0f : (wave * maxOffsetX);
+        const float curOffY = ctx.reducedMotion ? 0.0f : (wave * maxOffsetY);
+        const float curScale = ctx.reducedMotion ? 1.0f : (1.0f + (targetScale - 1.0f) * wave);
+
         ImGui::BeginGroup();
-        if (offsetX > 0.5f) {
-            ImGui::Indent(offsetX);
+        if (curOffY > 0.5f) {
+            ImGui::Dummy(ImVec2(0.0f, curOffY));
+        }
+        if (curOffX > 0.5f) {
+            ImGui::Indent(curOffX);
+        }
+        const bool pushScaleFont = std::abs(curScale - 1.0f) > 0.01f;
+        if (pushScaleFont) {
+            ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * curScale);
+        }
+        if (tag == "PhaseAnimator") {
+            const auto phases = parseOptionCsv(node.attribute("phases").value_or("Idle,Active,Peak"));
+            if (!phases.empty()) {
+                const size_t idx = ctx.reducedMotion
+                    ? 0u
+                    : (static_cast<size_t>(std::floor(ctx.timeSeconds / duration)) % phases.size());
+                ImGui::TextColored(
+                    ctx.darkMode ? ImVec4(0.56f, 0.80f, 0.98f, 1.0f) : ImVec4(0.04f, 0.45f, 0.72f, 1.0f),
+                    "Phase: %s (%.1fs)",
+                    phases[idx].c_str(),
+                    static_cast<double>(duration));
+            }
         }
         renderChildrenList(false, 4.0f);
-        if (offsetX > 0.5f) {
-            ImGui::Unindent(offsetX);
+        if (pushScaleFont) {
+            ImGui::PopFont();
+        }
+        if (curOffX > 0.5f) {
+            ImGui::Unindent(curOffX);
         }
         ImGui::EndGroup();
         recordGeometryAndInteractions(node, style, {}, ctx);
@@ -1748,26 +2307,24 @@ void ImGuiRenderer::renderPendingDialog(FyreTabSession& session) {
         ImGui::TextWrapped("%s", req->message.c_str());
         ImGui::Dummy(ImVec2(0.0f, 6.0f));
 
-        static std::unordered_map<uint64_t, std::string> s_promptBuffers;
+        bool submittedByEnter = false;
         if (req->kind == bridge::DialogKind::Prompt) {
-            auto& pbuf = s_promptBuffers[req->id];
-            if (pbuf.empty() && !req->defaultText.empty()) {
-                pbuf = req->defaultText;
+            // Member buffer initialized ONCE via try_emplace so users can clear defaultText cleanly!
+            auto [it, _] = m_promptBuffers.try_emplace(req->id, req->defaultText);
+            if (ImGui::IsWindowAppearing()) {
+                ImGui::SetKeyboardFocusHere();
             }
-            char tmp[256];
-            std::strncpy(tmp, pbuf.c_str(), sizeof(tmp) - 1);
-            tmp[sizeof(tmp) - 1] = '\0';
-            if (ImGui::InputText("##PromptInput", tmp, sizeof(tmp))) {
-                pbuf = tmp;
-            }
+            ImGui::SetNextItemWidth(260.0f);
+            submittedByEnter = detail::inputTextStdString("##PromptInput", it->second, ImGuiInputTextFlags_EnterReturnsTrue);
         }
 
-        if (ImGui::Button("OK", ImVec2(90.0f, 0.0f))) {
+        if (submittedByEnter || ImGui::Button("OK", ImVec2(90.0f, 0.0f))) {
             bridge::DialogResponse resp;
             resp.accepted = true;
             if (req->kind == bridge::DialogKind::Prompt) {
-                resp.text = s_promptBuffers[req->id];
-                s_promptBuffers.erase(req->id);
+                const auto it = m_promptBuffers.find(req->id);
+                resp.text = (it != m_promptBuffers.end()) ? it->second : std::string{};
+                m_promptBuffers.erase(req->id);
             }
             const uint64_t idCopy = req->id;
             ImGui::CloseCurrentPopup();
@@ -1776,7 +2333,7 @@ void ImGuiRenderer::renderPendingDialog(FyreTabSession& session) {
         if (req->kind != bridge::DialogKind::Alert) {
             ImGui::SameLine();
             if (ImGui::Button("Cancel", ImVec2(90.0f, 0.0f))) {
-                s_promptBuffers.erase(req->id);
+                m_promptBuffers.erase(req->id);
                 const uint64_t idCopy = req->id;
                 ImGui::CloseCurrentPopup();
                 session.respondDialog(idCopy, bridge::DialogResponse{false, std::nullopt});
@@ -1861,8 +2418,35 @@ void ImGuiRenderer::renderLifecycleOverlay(FyreTabSession& session, RenderContex
     else if (conn.tag == bridge::ConnectionStateTag::Disconnected) kind = bridge::LifecycleKind::Disconnected;
     else if (conn.tag == bridge::ConnectionStateTag::Error) kind = bridge::LifecycleKind::Error;
 
-    const auto resolved = session.engine().lifecycleStore().resolve(kind, session.currentUrl());
-    const bridge::LifecyclePresentation pres = session.lifecyclePresentationOverride().value_or(resolved.presentation);
+    // Cache resolved lifecycle template + parsed FyreNodeStore across frames until state/URL/store version changes
+    // (ZERO per-frame disk I/O or FyreNodeStore rebuild!)
+    const uint64_t storeVer = session.engine().lifecycleStore().version();
+    if (!m_cachedLifecycle.valid
+        || m_cachedLifecycle.kind != kind
+        || m_cachedLifecycle.url != session.currentUrl()
+        || m_cachedLifecycle.storeVersion != storeVer) {
+        m_cachedLifecycle.kind = kind;
+        m_cachedLifecycle.url = session.currentUrl();
+        m_cachedLifecycle.storeVersion = storeVer;
+        m_cachedLifecycle.resolved = session.engine().lifecycleStore().resolve(kind, session.currentUrl());
+        m_cachedLifecycle.parsedStore.clear(nullptr);
+        m_cachedLifecycle.parsedStore.resetSequence();
+        m_cachedLifecycle.hasParsedStore = false;
+
+        if (m_cachedLifecycle.resolved.rootNode.has_value()) {
+            bridge::RenderCommit synthetic;
+            synthetic.sequence = 1;
+            synthetic.ops.push_back(bridge::RenderOp::resetDocument(*m_cachedLifecycle.resolved.rootNode));
+            bool resync = false;
+            if (m_cachedLifecycle.parsedStore.applyCommit(synthetic, nullptr, nullptr, ctx.reducedMotion, resync)
+                && m_cachedLifecycle.parsedStore.rootId().has_value()) {
+                m_cachedLifecycle.hasParsedStore = true;
+            }
+        }
+        m_cachedLifecycle.valid = true;
+    }
+
+    const bridge::LifecyclePresentation pres = session.lifecyclePresentationOverride().value_or(m_cachedLifecycle.resolved.presentation);
     const bool hasBody = session.store().hasRenderedBody();
 
     LifecycleContextValues lcVals;
@@ -1882,25 +2466,16 @@ void ImGuiRenderer::renderLifecycleOverlay(FyreTabSession& session, RenderContex
     g.pushCol(ImGuiCol_ChildBg, fullCover ? RgbaColor{0.08f, 0.10f, 0.15f, 0.98f} : RgbaColor{0.12f, 0.15f, 0.22f, 0.94f});
     g.pushCol(ImGuiCol_Border, {0.95f, 0.45f, 0.12f, 0.90f});
 
-    if (ImGui::BeginChild("##FyreLifecycleOverlay", ImVec2(0.0f, fullCover ? 260.0f : 120.0f), ImGuiChildFlags_Borders)) {
-        if (resolved.rootNode.has_value()) {
-            FyreNodeStore tmplStore;
-            bridge::RenderCommit synthetic;
-            synthetic.sequence = 1;
-            synthetic.ops.push_back(bridge::RenderOp::resetDocument(*resolved.rootNode));
-            bool resync = false;
-            if (tmplStore.applyCommit(synthetic, nullptr, nullptr, ctx.reducedMotion, resync)
-                && tmplStore.rootId().has_value()) {
-                RenderContext tmplCtx = ctx;
-                tmplCtx.activeNodes = &tmplStore.nodes();
-                tmplCtx.isLifecycleTemplate = true;
-                tmplCtx.lifecycleValues = lcVals;
-                if (const auto* r = tmplStore.findNode(*tmplStore.rootId())) {
-                    renderNode(*r, tmplCtx);
-                }
+    if (ImGui::BeginChild("##FyreLifecycleOverlay", ImVec2(0.0f, fullCover ? 260.0f : 136.0f), ImGuiChildFlags_Borders)) {
+        if (m_cachedLifecycle.hasParsedStore && m_cachedLifecycle.parsedStore.rootId().has_value()) {
+            RenderContext tmplCtx = ctx;
+            tmplCtx.activeNodes = &m_cachedLifecycle.parsedStore.nodes();
+            tmplCtx.isLifecycleTemplate = true;
+            tmplCtx.lifecycleValues = lcVals;
+            if (const auto* r = m_cachedLifecycle.parsedStore.findNode(*m_cachedLifecycle.parsedStore.rootId())) {
+                renderNode(*r, tmplCtx);
             }
         } else {
-            // Tier 4 built-in Dear ImGui fallback
             const char* heading = (kind == bridge::LifecycleKind::Launch) ? "Starting Fyre Session..."
                 : (kind == bridge::LifecycleKind::Connecting ? "Connecting..."
                    : (kind == bridge::LifecycleKind::Disconnected ? "Connection Lost" : "Unable to Load Route"));
@@ -1919,8 +2494,14 @@ void ImGuiRenderer::renderLifecycleOverlay(FyreTabSession& session, RenderContex
 }
 
 void ImGuiRenderer::renderSession(FyreTabSession& session, float deltaSeconds) {
-    m_elapsedSeconds += std::max(0.0f, deltaSeconds);
+    const float dt = std::max(0.0f, deltaSeconds);
+    m_elapsedSeconds += dt;
     m_lastAriaMetadata.clear();
+
+    if (session.store().documentGeneration() != m_lastDocumentGeneration) {
+        m_lastDocumentGeneration = session.store().documentGeneration();
+        prunePerDocumentState();
+    }
 
     RenderContext ctx;
     ctx.session = &session;
@@ -1931,12 +2512,19 @@ void ImGuiRenderer::renderSession(FyreTabSession& session, float deltaSeconds) {
     ctx.imageLoader = &session.engine().imageLoader();
     ctx.geometry = session.geometry().get();
     ctx.textureUploader = m_textureUploader;
+    ctx.uiFonts = ctx.fontRegistry->uiFonts();
     ctx.activeNodes = &session.store().nodes();
     ctx.isFrozenSnapshot = false;
     ctx.reducedMotion = session.engine().preferences().reducedMotion;
     ctx.darkMode = (session.engine().preferences().colorScheme != bridge::ColorScheme::Light);
     ctx.timeSeconds = m_elapsedSeconds;
-    ctx.customModifiers = ctx.registry->customModifiersSnapshot();
+    ctx.deltaSeconds = dt;
+    if (const auto* frozenMods = ctx.registry->customModifiersFrozen()) {
+        ctx.customModifiersPtr = frozenMods;
+    } else {
+        ctx.customModifiers = ctx.registry->customModifiersSnapshot();
+        ctx.customModifiersPtr = &ctx.customModifiers;
+    }
     ctx.modifierGeneration = ctx.registry->modifierGeneration();
     ctx.ariaSnapshotOut = &m_lastAriaMetadata;
 
@@ -1973,7 +2561,8 @@ void ImGuiRenderer::renderFrozenSnapshot(
     FyreTabSession& session,
     const FyreNodeSnapshot& snapshot,
     float deltaSeconds) {
-    m_elapsedSeconds += std::max(0.0f, deltaSeconds);
+    const float dt = std::max(0.0f, deltaSeconds);
+    m_elapsedSeconds += dt;
     if (snapshot.empty()) {
         return;
     }
@@ -1987,12 +2576,19 @@ void ImGuiRenderer::renderFrozenSnapshot(
     ctx.imageLoader = &session.engine().imageLoader();
     ctx.geometry = nullptr; // Frozen snapshot does not overwrite live DOM geometry
     ctx.textureUploader = m_textureUploader;
+    ctx.uiFonts = ctx.fontRegistry->uiFonts();
     ctx.activeNodes = &snapshot.nodes;
     ctx.isFrozenSnapshot = true; // Suppresses interactive events with FYRE-EVT-002!
     ctx.reducedMotion = session.engine().preferences().reducedMotion;
     ctx.darkMode = (session.engine().preferences().colorScheme != bridge::ColorScheme::Light);
     ctx.timeSeconds = m_elapsedSeconds;
-    ctx.customModifiers = ctx.registry->customModifiersSnapshot();
+    ctx.deltaSeconds = dt;
+    if (const auto* frozenMods = ctx.registry->customModifiersFrozen()) {
+        ctx.customModifiersPtr = frozenMods;
+    } else {
+        ctx.customModifiers = ctx.registry->customModifiersSnapshot();
+        ctx.customModifiersPtr = &ctx.customModifiers;
+    }
     ctx.modifierGeneration = ctx.registry->modifierGeneration();
 
     if (const auto it = snapshot.nodes.find(*snapshot.rootId); it != snapshot.nodes.end()) {
@@ -2012,7 +2608,12 @@ void ImGuiRenderer::renderDetached(
     ctx.styleParser = &styleParser;
     ctx.diagnostics = &diagnostics;
     ctx.activeNodes = &nodes;
-    ctx.customModifiers = registry.customModifiersSnapshot();
+    if (const auto* frozenMods = registry.customModifiersFrozen()) {
+        ctx.customModifiersPtr = frozenMods;
+    } else {
+        ctx.customModifiers = registry.customModifiersSnapshot();
+        ctx.customModifiersPtr = &ctx.customModifiers;
+    }
     ctx.modifierGeneration = registry.modifierGeneration();
     renderNode(root, ctx);
 }

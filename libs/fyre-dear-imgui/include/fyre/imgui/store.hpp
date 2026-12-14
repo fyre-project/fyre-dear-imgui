@@ -99,6 +99,7 @@ public:
     [[nodiscard]] std::optional<bridge::NodeId> rootId() const noexcept { return m_rootId; }
     [[nodiscard]] std::optional<bridge::NodeId> focusedNodeId() const noexcept { return m_focusedNodeId; }
     [[nodiscard]] uint64_t focusGeneration() const noexcept { return m_focusGeneration; }
+    [[nodiscard]] uint64_t documentGeneration() const noexcept { return m_documentGeneration; }
     [[nodiscard]] uint64_t lastAppliedSequence() const noexcept { return m_lastAppliedSequence; }
     [[nodiscard]] bool hasRenderedBody() const noexcept { return m_rootId.has_value() && !m_nodes.empty(); }
     [[nodiscard]] size_t nodeCount() const noexcept { return m_nodes.size(); }
@@ -138,6 +139,7 @@ private:
     std::unordered_map<bridge::NodeId, FyreNode> m_nodes;
     std::optional<bridge::NodeId> m_focusedNodeId;
     uint64_t m_focusGeneration = 0;
+    uint64_t m_documentGeneration = 1;
     uint64_t m_lastAppliedSequence = 0;
     size_t m_peakNodeCount = 0;
 };

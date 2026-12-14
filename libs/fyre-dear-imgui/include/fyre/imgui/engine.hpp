@@ -203,9 +203,18 @@ public:
     // Tab management
     bridge::Status createTab(std::string_view initialUrl, bridge::TabId& outTabId);
     void closeTab(bridge::TabId tabId);
+    [[nodiscard]] std::shared_ptr<FyreTabSession> tabSessionShared(bridge::TabId tabId) noexcept;
+    [[nodiscard]] std::shared_ptr<const FyreTabSession> tabSessionShared(bridge::TabId tabId) const noexcept;
     [[nodiscard]] FyreTabSession* tabSession(bridge::TabId tabId) noexcept;
     [[nodiscard]] const FyreTabSession* tabSession(bridge::TabId tabId) const noexcept;
     [[nodiscard]] std::vector<bridge::TabId> openTabIds() const;
+
+    // Navigation observer for shell chrome (route highlight, Source Inspector, URL bar)
+    using NavigationObserverFn = std::function<void(const bridge::NavigationEvent&)>;
+    void setNavigationObserver(NavigationObserverFn observer);
+
+    // Flush queued SFNT font uploads safely before ImGui::NewFrame() (while atlas unlocked)
+    size_t flushPendingFonts() { return m_fontRegistry.flushPendingImGuiFonts(); }
 
     // Live runtime environment sync (SPEC.md §2.3)
     void setClientProfile(const bridge::ClientProfile& profile);
@@ -283,7 +292,8 @@ private:
     bool m_started = false;
 
     mutable std::mutex m_tabsMutex;
-    std::unordered_map<bridge::TabId, std::unique_ptr<FyreTabSession>> m_tabs;
+    std::unordered_map<bridge::TabId, std::shared_ptr<FyreTabSession>> m_tabs;
+    NavigationObserverFn m_navigationObserver;
 
 #ifndef NDEBUG
     std::unique_ptr<DevToolsServer> m_devToolsServer;

@@ -94,6 +94,8 @@ bridge::LifecyclePresentation FyreLifecycleTemplateStore::presentationFromString
 void FyreLifecycleTemplateStore::setCacheDirectory(std::filesystem::path dir) {
     std::lock_guard lock(m_mutex);
     m_cacheDir = std::move(dir);
+    m_tier2Cache.clear();
+    m_version.fetch_add(1, std::memory_order_release);
 }
 
 std::filesystem::path FyreLifecycleTemplateStore::diskPathForOrigin(std::string_view origin) const {
@@ -139,8 +141,19 @@ void FyreLifecycleTemplateStore::ingestParsedTemplates(
     }
 
     if (!m_cacheDir.empty()) {
-        (void)persistOriginToDiskLocked(origin, merged);
+        if (persistOriginToDiskLocked(origin, merged)) {
+            const auto path = m_cacheDir / (sha256Hex(origin) + ".json");
+            std::error_code ec;
+            const auto sz = std::filesystem::file_size(path, ec);
+            const auto mt = std::filesystem::last_write_time(path, ec);
+            if (!ec) {
+                m_tier2Cache.insert_or_assign(origin, CachedDiskOrigin{mt, sz, merged});
+            } else {
+                m_tier2Cache.erase(origin);
+            }
+        }
     }
+    m_version.fetch_add(1, std::memory_order_release);
 }
 
 bool FyreLifecycleTemplateStore::registerBundledVml(std::string_view rawVml) {
@@ -157,6 +170,7 @@ bool FyreLifecycleTemplateStore::registerBundledVml(std::string_view rawVml) {
         st.parsedNode = tmpl.node;
         m_tier3Bundled.insert_or_assign(static_cast<uint8_t>(tmpl.kind), std::move(st));
     }
+    m_version.fetch_add(1, std::memory_order_release);
     return true;
 }
 
@@ -290,6 +304,7 @@ FyreLifecycleTemplateStore::loadOriginFromDisk(const std::string& origin) const 
     const auto path = m_cacheDir / (sha256Hex(origin) + ".json");
     std::error_code ec;
     if (!std::filesystem::exists(path, ec)) {
+        m_tier2Cache.erase(origin);
         return std::nullopt;
     }
 
@@ -301,6 +316,7 @@ FyreLifecycleTemplateStore::loadOriginFromDisk(const std::string& origin) const 
                 diag_code::kLifecycleCache,
                 "Discarded corrupt Tier-2 lifecycle cache for '" + origin + "': " + std::string(reason));
         }
+        m_tier2Cache.erase(origin);
         std::filesystem::remove(path, ec);
         return std::nullopt;
     };
@@ -308,6 +324,13 @@ FyreLifecycleTemplateStore::loadOriginFromDisk(const std::string& origin) const 
     const auto fileSize = std::filesystem::file_size(path, ec);
     if (ec || fileSize > kMaxBytesPerOrigin) {
         return discardCorrupt("exceeded 128 KiB limit");
+    }
+    const auto mtime = std::filesystem::last_write_time(path, ec);
+    if (!ec) {
+        if (const auto cit = m_tier2Cache.find(origin);
+            cit != m_tier2Cache.end() && cit->second.fileSize == fileSize && cit->second.mtime == mtime) {
+            return cit->second.templates;
+        }
     }
 
     bool ok = false;
@@ -349,6 +372,9 @@ FyreLifecycleTemplateStore::loadOriginFromDisk(const std::string& origin) const 
         if (st.parsedNode.has_value()) {
             out.insert_or_assign(static_cast<uint8_t>(*kind), std::move(st));
         }
+    }
+    if (!ec) {
+        m_tier2Cache.insert_or_assign(origin, CachedDiskOrigin{mtime, fileSize, out});
     }
     return out;
 }
@@ -411,6 +437,7 @@ ResolvedLifecycleTemplate FyreLifecycleTemplateStore::resolve(
 void FyreLifecycleTemplateStore::clearLiveTemplates() {
     std::lock_guard lock(m_mutex);
     m_tier1Live.clear();
+    m_version.fetch_add(1, std::memory_order_release);
 }
 
 void FyreLifecycleTemplateStore::flushToDisk() {

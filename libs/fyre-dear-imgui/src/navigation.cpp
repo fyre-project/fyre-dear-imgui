@@ -43,11 +43,13 @@ void NavigationCoordinator::handleNavigationEvent(
     m_errorBanner.reset();
 
     if (event.presentationHint == bridge::PresentationHint::Sheet) {
-        m_activeSheet = entry;
+        m_activeSheet = std::move(entry);
         m_expectingMount = true;
+        return;
     } else if (event.presentationHint == bridge::PresentationHint::FullScreenCover) {
-        m_activeFullScreenCover = entry;
+        m_activeFullScreenCover = std::move(entry);
         m_expectingMount = true;
+        return;
     } else if (event.presentationHint == bridge::PresentationHint::PopToRoot) {
         m_activeSheet.reset();
         m_activeFullScreenCover.reset();

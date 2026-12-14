@@ -367,20 +367,40 @@ std::string FyreElementRegistry::invokeCapability(
 }
 
 void FyreElementRegistry::freeze() {
+    std::lock_guard lock(m_mutex);
     m_frozen.store(true, std::memory_order_release);
 }
 
 std::optional<RegisteredViewEntry> FyreElementRegistry::lookupExact(std::string_view tagName) const {
+    if (m_frozen.load(std::memory_order_acquire)) {
+        const auto it = m_elements.find(tagName);
+        if (it == m_elements.end()) {
+            return std::nullopt;
+        }
+        return it->second;
+    }
     std::lock_guard lock(m_mutex);
-    const auto it = m_elements.find(std::string(tagName));
+    const auto it = m_elements.find(tagName);
     if (it == m_elements.end()) {
         return std::nullopt;
     }
     return it->second;
 }
 
+const RegisteredViewEntry* FyreElementRegistry::lookupExactFrozen(std::string_view tagName) const noexcept {
+    if (!m_frozen.load(std::memory_order_acquire)) {
+        return nullptr;
+    }
+    const auto it = m_elements.find(tagName);
+    return (it != m_elements.end()) ? &it->second : nullptr;
+}
+
 std::optional<std::string> FyreElementRegistry::suggestTag(std::string_view tagName) const {
     const std::string lower = SafeAttributes::toLowerAscii(tagName);
+    if (m_frozen.load(std::memory_order_acquire)) {
+        const auto it = m_lowerCaseIndex.find(lower);
+        return (it != m_lowerCaseIndex.end()) ? std::optional<std::string>(it->second) : std::nullopt;
+    }
     std::lock_guard lock(m_mutex);
     const auto it = m_lowerCaseIndex.find(lower);
     if (it == m_lowerCaseIndex.end()) {
@@ -390,18 +410,34 @@ std::optional<std::string> FyreElementRegistry::suggestTag(std::string_view tagN
 }
 
 bool FyreElementRegistry::hasElement(std::string_view tagName) const {
+    if (m_frozen.load(std::memory_order_acquire)) {
+        return m_elements.find(tagName) != m_elements.end();
+    }
     std::lock_guard lock(m_mutex);
-    return m_elements.contains(std::string(tagName));
+    return m_elements.find(tagName) != m_elements.end();
 }
 
 size_t FyreElementRegistry::elementCount() const {
+    if (m_frozen.load(std::memory_order_acquire)) {
+        return m_elements.size();
+    }
     std::lock_guard lock(m_mutex);
     return m_elements.size();
 }
 
 std::unordered_map<std::string, std::vector<CustomModifierEntry>> FyreElementRegistry::customModifiersSnapshot() const {
+    if (m_frozen.load(std::memory_order_acquire)) {
+        return m_customModifiers;
+    }
     std::lock_guard lock(m_mutex);
     return m_customModifiers;
+}
+
+const std::unordered_map<std::string, std::vector<CustomModifierEntry>>* FyreElementRegistry::customModifiersFrozen() const noexcept {
+    if (!m_frozen.load(std::memory_order_acquire)) {
+        return nullptr;
+    }
+    return &m_customModifiers;
 }
 
 std::shared_ptr<const std::unordered_set<std::string>> FyreElementRegistry::customModifierNameSet() const {

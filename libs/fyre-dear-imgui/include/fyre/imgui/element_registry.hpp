@@ -96,6 +96,8 @@ public:
 
     // Exact byte-wise case-sensitive lookup + O(1) case-insensitive typo hint (FYRE-TAG-002).
     [[nodiscard]] std::optional<RegisteredViewEntry> lookupExact(std::string_view tagName) const;
+    // Lock-free zero-copy pointer lookup valid once isFrozen() == true (immutable boot catalog).
+    [[nodiscard]] const RegisteredViewEntry* lookupExactFrozen(std::string_view tagName) const noexcept;
     [[nodiscard]] std::optional<std::string> suggestTag(std::string_view tagName) const;
     [[nodiscard]] bool hasElement(std::string_view tagName) const;
     [[nodiscard]] size_t elementCount() const;
@@ -105,6 +107,8 @@ public:
         return m_modifierGeneration.load(std::memory_order_acquire);
     }
     [[nodiscard]] std::unordered_map<std::string, std::vector<CustomModifierEntry>> customModifiersSnapshot() const;
+    // Lock-free zero-copy reference valid once isFrozen() == true (immutable boot modifiers).
+    [[nodiscard]] const std::unordered_map<std::string, std::vector<CustomModifierEntry>>* customModifiersFrozen() const noexcept;
     [[nodiscard]] std::shared_ptr<const std::unordered_set<std::string>> customModifierNameSet() const;
 
     // Build boot-time immutable DialectManifest & DialectCapabilities (SPEC.md §3.4)
@@ -120,8 +124,14 @@ private:
     std::atomic<bool> m_frozen{false};
     std::atomic<uint64_t> m_modifierGeneration{1};
 
+    struct TransparentStringHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view sv) const noexcept { return std::hash<std::string_view>{}(sv); }
+        size_t operator()(const std::string& s) const noexcept { return std::hash<std::string_view>{}(s); }
+    };
+
     std::vector<std::string> m_elementOrder;
-    std::unordered_map<std::string, RegisteredViewEntry> m_elements;
+    std::unordered_map<std::string, RegisteredViewEntry, TransparentStringHash, std::equal_to<>> m_elements;
     std::unordered_map<std::string, std::string> m_lowerCaseIndex; // lowercase -> first canonical casing
 
     std::unordered_map<std::string, std::vector<CustomModifierEntry>> m_customModifiers;

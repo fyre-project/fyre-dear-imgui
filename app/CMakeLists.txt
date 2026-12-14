@@ -12,6 +12,7 @@ target_link_libraries(fyre_showcase
 target_compile_definitions(fyre_showcase
     PRIVATE
         FYRE_BRAND_ICON_PATH="${CMAKE_CURRENT_SOURCE_DIR}/resources/fyre-mark-128.png"
+        FYRE_APP_ICON_PATH="${CMAKE_CURRENT_SOURCE_DIR}/resources/fyre-appicon-256.png"
 )
 
 if(FYRE_HAS_SDL2_GL3)

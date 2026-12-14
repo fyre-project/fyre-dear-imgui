@@ -117,6 +117,7 @@ struct ResolvedImGuiStyle {
     std::optional<std::string> coverBindingAttr;
     std::optional<std::string> coverSlotName;
     std::optional<std::string> searchBindingAttr;
+    std::optional<std::string> explicitId;
 
     // Text-specific (VSS §11)
     std::optional<float> fontSize;

@@ -33,11 +33,18 @@ void test16RouteZeroDiagnosticSweep() {
 
     ImGuiContext* ctx = ImGui::CreateContext();
     ImGui::SetCurrentContext(ctx);
+    ImGui::GetIO().IniFilename = nullptr;
+    ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    ImGui::GetIO().ConfigInputTrickleEventQueue = false;
     HeadlessRasterizer rasterizer(1280, 800);
     rasterizer.attachToImGuiIO(ImGui::GetIO());
+    (void)controller.engine().fontRegistry().loadDefaultUiFonts(16.0f);
     ShowcaseController::applyFyreImGuiTheme(true);
     controller.setTextureUploader([&](DecodedImage& img) {
         return rasterizer.registerRgbaTexture(img.width, img.height, img.rgbaPixels);
+    });
+    controller.setTextureDestroyer([&](uint64_t texId) {
+        rasterizer.destroyTexture(static_cast<ImTextureID>(texId));
     });
 
     const auto& routes = allShowcaseRoutes();
@@ -95,13 +102,136 @@ void test16RouteZeroDiagnosticSweep() {
     controller.engine().clipboardCapability()->writeString(controller.inspector().currentTabSource());
     FYRE_CHECK(controller.engine().clipboardCapability()->readString().find("--fyre-accent") != std::string::npos);
 
-    // Verify interactive counter diff via InputEvent.Activate
+    // Verify interactive counter diff via REAL ImGuiIO mouse click on "+ 1" button!
+    auto stepShowcaseFrame = [&]() {
+        (void)controller.engine().flushPendingFonts();
+        ImGui::GetIO().DeltaTime = 1.0f / 60.0f;
+        ImGui::NewFrame();
+        controller.renderShowcaseUi(1.0f / 60.0f);
+        ImGui::Render();
+    };
+    auto clickAt = [&](float x, float y) {
+        ImGuiIO& io = ImGui::GetIO();
+        io.AddMousePosEvent(x, y);
+        stepShowcaseFrame();
+        io.AddMouseButtonEvent(0, true);
+        stepShowcaseFrame();
+        io.AddMouseButtonEvent(0, false);
+        stepShowcaseFrame();
+    };
+
     controller.navigateToRoute("/counter");
+    stepShowcaseFrame();
+    stepShowcaseFrame();
     const auto* incBtn = controller.activeTab()->store().findByAttrId("counter-inc");
     FYRE_CHECK(incBtn != nullptr);
-    FYRE_CHECK(controller.activeTab()->dispatchActivate(incBtn->id));
+    const auto incBox = controller.activeTab()->geometry()->layoutBox(incBtn->id);
+    FYRE_CHECK(incBox.has_value() && incBox->width > 10.0);
+    clickAt(static_cast<float>(incBox->x + incBox->width * 0.5), static_cast<float>(incBox->y + incBox->height * 0.5));
     FYRE_CHECK(controller.counterValue() == 1);
+    const auto* counterValNode = controller.activeTab()->store().findByAttrId("counter-value");
+    FYRE_CHECK(counterValNode != nullptr && controller.activeTab()->store().collectText(counterValNode->id) == "Count: 1");
 
+    // Verify <Link href="/vss"> click syncs ShowcaseController::currentRoute() AND SourceInspector!
+    controller.navigateToRoute("/buttons");
+    stepShowcaseFrame();
+    stepShowcaseFrame();
+    const auto* linkVss = controller.activeTab()->store().findByAttrId("btn-link-vss");
+    FYRE_CHECK(linkVss != nullptr);
+    const auto linkBox = controller.activeTab()->geometry()->layoutBox(linkVss->id);
+    FYRE_CHECK(linkBox.has_value());
+    clickAt(static_cast<float>(linkBox->x + linkBox->width * 0.5), static_cast<float>(linkBox->y + linkBox->height * 0.5));
+    stepShowcaseFrame();
+    FYRE_CHECK(controller.currentRoute() == "/vss");
+    controller.inspector().setActiveTab(SourceInspector::Tab::Vml);
+    FYRE_CHECK(controller.inspector().currentTabSource().find("VSS 1.0 Cascade") != std::string::npos);
+
+    // Verify /forms live EditControl summary updates on typing into InputText & MultiDatePicker!
+    controller.navigateToRoute("/forms");
+    stepShowcaseFrame();
+    stepShowcaseFrame();
+    const auto* formName = controller.activeTab()->store().findByAttrId("form-name");
+    FYRE_CHECK(formName != nullptr);
+    const auto fnBox = controller.activeTab()->geometry()->layoutBox(formName->id);
+    FYRE_CHECK(fnBox.has_value());
+    clickAt(static_cast<float>(fnBox->x + 30.0), static_cast<float>(fnBox->y + fnBox->height * 0.5));
+    ImGui::GetIO().AddInputCharactersUTF8("-ok");
+    stepShowcaseFrame();
+    stepShowcaseFrame();
+    const auto* liveSummary = controller.activeTab()->store().findByAttrId("forms-live-summary");
+    FYRE_CHECK(liveSummary != nullptr);
+    FYRE_CHECK(controller.activeTab()->store().collectText(liveSummary->id).find("#form-name") != std::string::npos);
+
+    // Verify /collections add + remove row and TabBar switch!
+    controller.navigateToRoute("/collections");
+    stepShowcaseFrame();
+    stepShowcaseFrame();
+    const auto* tbl = controller.activeTab()->store().findByAttrId("coll-table");
+    FYRE_CHECK(tbl != nullptr);
+    const size_t initialChildren = tbl->childIds.size();
+    const auto* addBtn = controller.activeTab()->store().findByAttrId("coll-add-row");
+    const auto* remBtn = controller.activeTab()->store().findByAttrId("coll-remove-row");
+    FYRE_CHECK(addBtn != nullptr && remBtn != nullptr);
+    const auto addBox = controller.activeTab()->geometry()->layoutBox(addBtn->id);
+    FYRE_CHECK(addBox.has_value());
+    clickAt(static_cast<float>(addBox->x + addBox->width * 0.5), static_cast<float>(addBox->y + addBox->height * 0.5));
+    FYRE_CHECK(controller.activeTab()->store().findByAttrId("coll-table")->childIds.size() == initialChildren + 1);
+    const auto remBox = controller.activeTab()->geometry()->layoutBox(remBtn->id);
+    FYRE_CHECK(remBox.has_value());
+    clickAt(static_cast<float>(remBox->x + remBox->width * 0.5), static_cast<float>(remBox->y + remBox->height * 0.5));
+    FYRE_CHECK(controller.activeTab()->store().findByAttrId("coll-table")->childIds.size() == initialChildren);
+
+    // Switch /collections TabBar to ScrollView tab via real ImGuiIO mouse click
+    const auto* scrollTab = controller.activeTab()->store().findByAttrId("coll-tab-scroll");
+    const auto* collTabs = controller.activeTab()->store().findByAttrId("coll-tabs");
+    FYRE_CHECK(scrollTab != nullptr && collTabs != nullptr);
+    const auto stBox = controller.activeTab()->geometry()->layoutBox(scrollTab->id);
+    FYRE_CHECK(stBox.has_value());
+    clickAt(static_cast<float>(stBox->x + stBox->width * 0.5), static_cast<float>(stBox->y + stBox->height * 0.5));
+    FYRE_CHECK(collTabs->controlState.tag == bridge::ControlStateSchema::Selection);
+    FYRE_CHECK(!collTabs->controlState.listValues.empty() && collTabs->controlState.listValues.front() == "scroll");
+
+    // Verify /navigation Sheet dismiss never hijacks goBack() to previous route!
+    controller.navigateToRoute("/navigation");
+    stepShowcaseFrame();
+    stepShowcaseFrame();
+    const auto* sheetBtn = controller.activeTab()->store().findByAttrId("nav-sheet");
+    FYRE_CHECK(sheetBtn != nullptr);
+    const auto shBox = controller.activeTab()->geometry()->layoutBox(sheetBtn->id);
+    FYRE_CHECK(shBox.has_value());
+    clickAt(static_cast<float>(shBox->x + shBox->width * 0.5), static_cast<float>(shBox->y + shBox->height * 0.5));
+    FYRE_CHECK(controller.activeTab()->navigation().activeSheet().has_value());
+    controller.activeTab()->dismissSheet();
+    stepShowcaseFrame();
+    FYRE_CHECK(!controller.activeTab()->navigation().activeSheet().has_value());
+    FYRE_CHECK(controller.currentRoute() == "/navigation");
+
+    // Verify /animations Reduced Motion badge updates live on click
+    controller.navigateToRoute("/animations");
+    stepShowcaseFrame();
+    stepShowcaseFrame();
+    const auto* rmBtn = controller.activeTab()->store().findByAttrId("anim-toggle-rm");
+    FYRE_CHECK(rmBtn != nullptr);
+    const auto rmBox = controller.activeTab()->geometry()->layoutBox(rmBtn->id);
+    FYRE_CHECK(rmBox.has_value());
+    clickAt(static_cast<float>(rmBox->x + rmBox->width * 0.5), static_cast<float>(rmBox->y + rmBox->height * 0.5));
+    const auto* rmBadge = controller.activeTab()->store().findByAttrId("anim-rm-badge");
+    FYRE_CHECK(rmBadge != nullptr && rmBadge->attribute("text") == std::optional<std::string_view>("Reduced Motion: ON"));
+
+    // Verify /lifecycle online/offline badge updates live on click
+    controller.navigateToRoute("/lifecycle");
+    stepShowcaseFrame();
+    stepShowcaseFrame();
+    const auto* offBtn = controller.activeTab()->store().findByAttrId("lc-toggle-offline");
+    FYRE_CHECK(offBtn != nullptr);
+    const auto offBox = controller.activeTab()->geometry()->layoutBox(offBtn->id);
+    FYRE_CHECK(offBox.has_value());
+    clickAt(static_cast<float>(offBox->x + offBox->width * 0.5), static_cast<float>(offBox->y + offBox->height * 0.5));
+    const auto* netBadge = controller.activeTab()->store().findByAttrId("lc-net-badge");
+    FYRE_CHECK(netBadge != nullptr && netBadge->attribute("text") == std::optional<std::string_view>("Network: Offline"));
+
+    controller.engine().imageLoader().clearCache();
+    controller.engine().fontRegistry().resetUiFonts();
     ImGui::DestroyContext(ctx);
 }
 

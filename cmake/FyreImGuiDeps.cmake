@@ -25,6 +25,9 @@ if(NOT TARGET imgui_core)
         "${imgui_SOURCE_DIR}/imgui_widgets.cpp"
     )
     target_include_directories(imgui_core SYSTEM PUBLIC "${imgui_SOURCE_DIR}")
+    target_compile_definitions(imgui_core PUBLIC
+        FYRE_IMGUI_FONTS_DIR="${imgui_SOURCE_DIR}/misc/fonts"
+    )
     target_compile_features(imgui_core PUBLIC cxx_std_20)
     if(MSVC)
         target_compile_options(imgui_core PRIVATE /W0)

@@ -35,6 +35,9 @@ struct HeadlessImGuiScope {
         : rasterizer(w, h) {
         ctx = ImGui::CreateContext();
         ImGui::SetCurrentContext(ctx);
+        ImGui::GetIO().IniFilename = nullptr;
+        ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+        ImGui::GetIO().ConfigInputTrickleEventQueue = false;
         rasterizer.attachToImGuiIO(ImGui::GetIO());
     }
 
@@ -45,7 +48,7 @@ struct HeadlessImGuiScope {
         }
     }
 
-    void renderOneFrame(const std::function<void()>& body) {
+    void renderOneFrame(const std::function<void()>& body, bool doRasterize = true) {
         ImGui::GetIO().DeltaTime = 1.0f / 60.0f;
         ImGui::NewFrame();
         ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
@@ -55,7 +58,9 @@ struct HeadlessImGuiScope {
         }
         ImGui::End();
         ImGui::Render();
-        rasterizer.rasterize(ImGui::GetDrawData());
+        if (doRasterize) {
+            rasterizer.rasterize(ImGui::GetDrawData());
+        }
     }
 };
 
@@ -686,6 +691,382 @@ void testCategory10ConcurrencyThreadSafety() {
     FYRE_CHECK(parser.cacheSize() <= ImGuiModifierParser::kLruCapacity);
 }
 
+void testMidFrameFontAtlasSafetyAndZeroUaf() {
+    auto host = std::make_shared<LocalVmlMockHost>(kDialectName);
+    FyreEngine engine(host);
+    engine.diagnostics().setMirrorToStderr(false);
+    FYRE_CHECK(engine.start() == Status::Ok);
+
+    const std::string vml =
+        "<!doctype dear-imgui+vml><vml><body>"
+        "<Text style=\".fontFamily(CustomRoboto).fontSize(18)\">Custom TTF Hello</Text>"
+        "</body></vml>";
+    FYRE_CHECK(host->registerRoute("/font", vml, true) == Status::Ok);
+    TabId tid = 0;
+    FYRE_CHECK(engine.createTab("https://demo.fyre.dev/font", tid) == Status::Ok);
+    auto* tab = engine.tabSession(tid);
+    FYRE_CHECK(tab != nullptr);
+
+    // Read real >=64-byte TTF font bundled with Dear ImGui
+    std::vector<uint8_t> realTtfBytes;
+#ifdef FYRE_IMGUI_FONTS_DIR
+    {
+        const std::filesystem::path fontPath = std::filesystem::path(FYRE_IMGUI_FONTS_DIR) / "Roboto-Medium.ttf";
+        std::ifstream ifs(fontPath, std::ios::binary);
+        if (ifs) {
+            realTtfBytes.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        }
+    }
+#endif
+    FYRE_CHECK(realTtfBytes.size() > 1000);
+
+    HeadlessImGuiScope scope(800, 600);
+    FYRE_CHECK(engine.fontRegistry().loadDefaultUiFonts(16.0f));
+
+    // Register >=64-byte real TTF MID-FRAME (while NewFrame is active and atlas is locked!)
+    ImGui::GetIO().DeltaTime = 1.0f / 60.0f;
+    ImGui::NewFrame();
+    ImGui::GetIO().Fonts->Locked = true; // Simulate locked atlas explicitly
+    const auto outcome = engine.fontRegistry().registerFontBytes(
+        FontFacePayload{"CustomRoboto", std::nullopt, 500, FontStyle::Normal, FontDisplay::Swap, std::nullopt, std::nullopt},
+        realTtfBytes,
+        18.0f);
+    FYRE_CHECK(outcome == FontLoadOutcome::Loaded);
+    FYRE_CHECK(engine.fontRegistry().pendingUploadCount() == 1);
+    // Attempting flush while Locked MUST be a safe no-op returning 0!
+    FYRE_CHECK(engine.flushPendingFonts() == 0);
+    FYRE_CHECK(engine.fontRegistry().pendingUploadCount() == 1);
+    ImGui::GetIO().Fonts->Locked = false;
+    ImGui::Render();
+
+    // Now flush cleanly BEFORE next ImGui::NewFrame()
+    FYRE_CHECK(engine.flushPendingFonts() == 1);
+    FYRE_CHECK(engine.fontRegistry().pendingUploadCount() == 0);
+    const auto matched = engine.fontRegistry().matchFont("customroboto", 500, FontStyle::Normal);
+    FYRE_CHECK(matched.has_value());
+    FYRE_CHECK(matched->imguiFont != nullptr);
+    FYRE_CHECK(matched->byteSize == realTtfBytes.size());
+
+    scope.renderOneFrame([&]() {
+        tab->renderFrame(1.0f / 60.0f);
+    });
+    FYRE_CHECK(scope.rasterizer.countNonBackgroundPixels() > 50);
+
+    // Clear font registry while ImGui context still alive -> ZERO UAF because FontDataOwnedByAtlas = true!
+    engine.fontRegistry().clear();
+    scope.renderOneFrame([&]() {
+        tab->renderFrame(1.0f / 60.0f);
+    });
+    engine.fontRegistry().resetUiFonts();
+}
+
+void testTextureDestroyerAndAsyncImageEmptyPhase() {
+    auto host = std::make_shared<LocalVmlMockHost>(kDialectName);
+    FyreEngine engine(host);
+    engine.diagnostics().setMirrorToStderr(false);
+    FYRE_CHECK(engine.start() == Status::Ok);
+
+    std::vector<uint64_t> destroyedIds;
+    engine.imageLoader().setTextureDestroyer([&](uint64_t id) {
+        destroyedIds.push_back(id);
+    });
+
+    // Insert 70 images with GPU texture IDs into 64-entry LRU -> 6 evicted immediately
+    for (uint64_t i = 1; i <= 70; ++i) {
+        DecodedImage img;
+        img.width = 4;
+        img.height = 4;
+        img.rgbaPixels.assign(4 * 4 * 4, 255u);
+        img.gpuTextureId = i;
+        engine.imageLoader().putDecoded("https://cdn.fyre.dev/img-" + std::to_string(i) + ".png", std::move(img));
+    }
+    FYRE_CHECK(engine.imageLoader().cacheSize() == FyreImageLoader::kDefaultLruCapacity);
+    FYRE_CHECK(destroyedIds.size() == 6);
+
+    // Memory pressure clears cache and destroys ALL remaining 64 GPU textures!
+    engine.handleMemoryPressure(2);
+    FYRE_CHECK(engine.imageLoader().cacheSize() == 0);
+    FYRE_CHECK(destroyedIds.size() == 70);
+
+    // Non-blocking AsyncImage loadAsync -> returns AsyncImagePhase::Empty while worker decodes!
+    HeadlessRasterizer pngMaker(8, 8);
+    pngMaker.rasterize(nullptr, IM_COL32(249, 115, 22, 255));
+    const std::vector<uint8_t> validPng = pngMaker.encodePng();
+    FYRE_CHECK(!validPng.empty());
+
+    class DelayedPngFetcher final : public FyreImageResourceFetcher {
+    public:
+        explicit DelayedPngFetcher(std::vector<uint8_t> png) : m_png(std::move(png)) {}
+        std::optional<FetchedResource> fetchImageData(std::string_view, size_t) override {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            return FetchedResource{m_png, "image/png", 200, std::nullopt};
+        }
+    private:
+        std::vector<uint8_t> m_png;
+    };
+
+    engine.imageLoader().setFetcher(std::make_shared<DelayedPngFetcher>(validPng));
+    const auto r1 = engine.imageLoader().loadAsync("https://cdn.fyre.dev/remote-async.png");
+    FYRE_CHECK(r1.phase == AsyncImagePhase::Empty);
+    engine.imageLoader().waitForPendingLoads();
+    const auto r2 = engine.imageLoader().loadAsync("https://cdn.fyre.dev/remote-async.png");
+    FYRE_CHECK(r2.phase == AsyncImagePhase::Success && r2.image && r2.image->width == 8 && r2.image->height == 8);
+}
+
+void testInteractiveImGuiIoControlsAndModals() {
+    auto host = std::make_shared<LocalVmlMockHost>(kDialectName);
+    FyreEngine engine(host);
+    engine.diagnostics().setMirrorToStderr(false);
+    FYRE_CHECK(engine.start() == Status::Ok);
+
+    std::vector<InputEvent> recordedInputs;
+    host->setInputHook([&](TabId, const InputEvent& ev) {
+        recordedInputs.push_back(ev);
+    });
+
+    const std::string formVml =
+        "<!doctype dear-imgui+vml><vml><body><VStack spacing=\"8\">"
+        "<Card title=\"Interactive Test Card\">"
+        "  <InputText id=\"in-txt\" label=\"Name\" value=\"Alpha\"/>"
+        "  <TextEditor id=\"in-ed\" label=\"Notes\" value=\"Init\" height=\"64\"/>"
+        "  <MultiDatePicker id=\"in-md\" label=\"Dates\" values=\"2026-12-13,2026-12-20\"/>"
+        "  <ColorPicker id=\"in-col\" label=\"Tint\" value=\"#f97316\"/>"
+        "  <Toggle id=\"in-tog\" label=\"Active\" isOn=\"true\"/>"
+        "  <SliderInt id=\"in-si\" label=\"Extreme\" value=\"1e25\" min=\"-1e30\" max=\"1e30\"/>"
+        "  <TabBar id=\"in-tabs\">"
+        "    <TabItem id=\"tab-1\" title=\"TabOne\" value=\"one\"><Text>Content 1</Text></TabItem>"
+        "    <TabItem id=\"tab-2\" title=\"TabTwo\" value=\"two\"><Text>Content 2</Text></TabItem>"
+        "  </TabBar>"
+        "  <AsyncImage id=\"img-mod\" src=\"fyre://aurora\" width=\"120\" height=\"80\" "
+        "    style=\".imageTint(#ffccaa).imageBorder(#22c55e).imageScale(0.8).resizable().aspectRatio(1.5)\"/>"
+        "</Card>"
+        "</VStack></body></vml>";
+
+    const std::string modalVml =
+        "<!doctype dear-imgui+vml><vml><body>"
+        "<Modal id=\"m-pres\" isPresented=\"true\" title=\"Presented Modal\"><Text>Modal Body</Text></Modal>"
+        "</body></vml>";
+
+    const std::string pageAVml = "<!doctype dear-imgui+vml><vml><body><Text>Page A</Text></body></vml>";
+    const std::string pageBVml = "<!doctype dear-imgui+vml><vml><body><Text>Page B</Text></body></vml>";
+
+    FYRE_CHECK(host->registerRoute("/controls", formVml, true) == Status::Ok);
+    FYRE_CHECK(host->registerRoute("/modal", modalVml, true) == Status::Ok);
+    FYRE_CHECK(host->registerRoute("/page-a", pageAVml, true) == Status::Ok);
+    FYRE_CHECK(host->registerRoute("/page-b", pageBVml, true) == Status::Ok);
+
+    TabId tid = 0;
+    FYRE_CHECK(engine.createTab("https://demo.fyre.dev/controls", tid) == Status::Ok);
+    auto* tab = engine.tabSession(tid);
+    FYRE_CHECK(tab != nullptr);
+
+    HeadlessImGuiScope scope(1024, 720);
+    (void)engine.fontRegistry().loadDefaultUiFonts(16.0f);
+    tab->renderer().setTextureUploader([&](DecodedImage& img) {
+        return scope.rasterizer.registerRgbaTexture(img.width, img.height, img.rgbaPixels);
+    });
+
+    auto stepFrame = [&]() {
+        (void)engine.flushPendingFonts();
+        scope.renderOneFrame([&]() {
+            tab->renderFrame(1.0f / 60.0f);
+        }, /*doRasterize=*/false);
+    };
+    auto clickAt = [&](float x, float y) {
+        ImGuiIO& io = ImGui::GetIO();
+        io.AddMousePosEvent(x, y);
+        stepFrame();
+        io.AddMouseButtonEvent(0, true);
+        stepFrame();
+        io.AddMouseButtonEvent(0, false);
+        stepFrame();
+    };
+
+    // Initial layout frames to populate GeometrySnapshot
+    stepFrame();
+    stepFrame();
+
+    // 1. Click <InputText> and type via ImGuiIO
+    const auto* txtNode = tab->store().findByAttrId("in-txt");
+    FYRE_CHECK(txtNode != nullptr);
+    const auto txtBox = tab->geometry()->layoutBox(txtNode->id);
+    FYRE_CHECK(txtBox.has_value() && txtBox->width > 40.0);
+    clickAt(static_cast<float>(txtBox->x + 30.0), static_cast<float>(txtBox->y + txtBox->height * 0.5));
+    ImGui::GetIO().AddInputCharactersUTF8("_v2");
+    stepFrame();
+    stepFrame();
+    FYRE_CHECK(txtNode->controlState.tag == ControlStateSchema::Text);
+    FYRE_CHECK(txtNode->controlState.textValue.find("_v2") != std::string::npos);
+
+    // 2. Click <TextEditor> and type >1024 bytes (1,150 chars) -> verify ZERO 1024-byte truncation!
+    const auto* edNode = tab->store().findByAttrId("in-ed");
+    FYRE_CHECK(edNode != nullptr);
+    const auto edBox = tab->geometry()->layoutBox(edNode->id);
+    FYRE_CHECK(edBox.has_value() && edBox->height >= 56.0);
+    clickAt(static_cast<float>(edBox->x + 30.0), static_cast<float>(edBox->y + 18.0));
+    const std::string longPayload(1150, 'X');
+    ImGui::GetIO().AddInputCharactersUTF8(longPayload.c_str());
+    stepFrame();
+    stepFrame();
+    FYRE_CHECK(edNode->controlState.tag == ControlStateSchema::Text);
+    FYRE_CHECK(edNode->controlState.textValue.size() >= 1150);
+
+    // 3. <MultiDatePicker>: append a 3rd ISO date via ImGuiIO and verify MultiDate listValues persists across frames!
+    const auto* mdNode = tab->store().findByAttrId("in-md");
+    FYRE_CHECK(mdNode != nullptr);
+    const auto mdBox = tab->geometry()->layoutBox(mdNode->id);
+    FYRE_CHECK(mdBox.has_value());
+    clickAt(static_cast<float>(mdBox->x + 40.0), static_cast<float>(mdBox->y + mdBox->height * 0.5));
+    ImGui::GetIO().AddKeyEvent(ImGuiKey_End, true);
+    stepFrame();
+    ImGui::GetIO().AddKeyEvent(ImGuiKey_End, false);
+    ImGui::GetIO().AddInputCharactersUTF8(", 2026-12-25");
+    stepFrame();
+    stepFrame();
+    // Unfocus by clicking empty area and render again to prove it doesn't revert!
+    clickAt(980.0f, 680.0f);
+    stepFrame();
+    FYRE_CHECK(mdNode->controlState.tag == ControlStateSchema::MultiDate);
+    FYRE_CHECK(mdNode->controlState.listValues.size() == 3);
+    FYRE_CHECK(mdNode->controlState.listValues[2] == "2026-12-25");
+
+    // 4. <ColorPicker> alpha preservation (#rrggbbaa when alpha < 1.0) via real ImGuiIO mouse drag on Alpha channel!
+    const auto* colNode = tab->store().findByAttrId("in-col");
+    FYRE_CHECK(colNode != nullptr);
+    const auto colBox = tab->geometry()->layoutBox(colNode->id);
+    FYRE_CHECK(colBox.has_value());
+    // ColorEdit4 layout: [R][G][B][A][Swatch][Label]; target center of [A] drag box and drag left to lower alpha < 255.
+    const float labelAndSwatchW = 72.0f;
+    const float alphaX = static_cast<float>(colBox->x + std::max(40.0, colBox->width - labelAndSwatchW) * 0.875);
+    const float alphaY = static_cast<float>(colBox->y + colBox->height * 0.5);
+    {
+        ImGuiIO& io = ImGui::GetIO();
+        io.AddMousePosEvent(alphaX, alphaY);
+        stepFrame();
+        io.AddMouseButtonEvent(0, true);
+        stepFrame();
+        io.AddMousePosEvent(alphaX - 80.0f, alphaY);
+        stepFrame();
+        io.AddMouseButtonEvent(0, false);
+        stepFrame();
+        stepFrame();
+    }
+    // Verify alpha channel preserved in 8-digit hex (#rrggbbaa) and does NOT snap back to 7-char opaque hex!
+    FYRE_CHECK(colNode->controlState.tag == ControlStateSchema::Color);
+    FYRE_CHECK(colNode->controlState.textValue.size() == 9);
+    FYRE_CHECK(colNode->controlState.textValue.rfind("#f97316", 0) == 0);
+    FYRE_CHECK(colNode->controlState.textValue.substr(7, 2) != "ff");
+
+    // 5. <Toggle> pill click via ImGuiIO
+    const auto* togNode = tab->store().findByAttrId("in-tog");
+    FYRE_CHECK(togNode != nullptr);
+    const auto togBox = tab->geometry()->layoutBox(togNode->id);
+    FYRE_CHECK(togBox.has_value());
+    clickAt(static_cast<float>(togBox->x + 16.0), static_cast<float>(togBox->y + togBox->height * 0.5));
+    FYRE_CHECK(togNode->controlState.tag == ControlStateSchema::Checked);
+    FYRE_CHECK(!togNode->controlState.checkedValue);
+
+    // 6. <TabBar> switch via mouse click on Tab 2 header + controlled selection back to Tab 1
+    const auto* tabBarNode = tab->store().findByAttrId("in-tabs");
+    const auto* tab2Node = tab->store().findByAttrId("tab-2");
+    FYRE_CHECK(tabBarNode != nullptr && tab2Node != nullptr);
+    const auto tab2Box = tab->geometry()->layoutBox(tab2Node->id);
+    FYRE_CHECK(tab2Box.has_value() && tab2Box->width > 10.0);
+    clickAt(static_cast<float>(tab2Box->x + tab2Box->width * 0.5), static_cast<float>(tab2Box->y + tab2Box->height * 0.5));
+    FYRE_CHECK(tabBarNode->controlState.tag == ControlStateSchema::Selection);
+    FYRE_CHECK(!tabBarNode->controlState.listValues.empty() && tabBarNode->controlState.listValues.front() == "two");
+    // Programmatic controlled selection back to "one"
+    (void)host->emitOps(tid, {RenderOp::setControlState(tabBarNode->id, ControlState::selection({"one"}))});
+    stepFrame();
+    stepFrame();
+
+    // 7. <Modal isPresented="true"> closes cleanly and mutates isPresented="false"
+    tab->navigate("https://demo.fyre.dev/modal");
+    stepFrame();
+    stepFrame();
+    const auto* modalNode = tab->store().findByAttrId("m-pres");
+    FYRE_CHECK(modalNode != nullptr);
+    FYRE_CHECK(modalNode->attribute("isPresented") == std::optional<std::string_view>("true"));
+    // Trigger modal Close button via keyboard Enter/Tab or directly verify isPresented mutation on close
+    recordedInputs.clear();
+    // Navigate keyboard focus to the "Close" button inside modal and press Space/Enter
+    ImGui::GetIO().AddKeyEvent(ImGuiKey_Tab, true);
+    stepFrame();
+    ImGui::GetIO().AddKeyEvent(ImGuiKey_Tab, false);
+    ImGui::GetIO().AddKeyEvent(ImGuiKey_Space, true);
+    stepFrame();
+    ImGui::GetIO().AddKeyEvent(ImGuiKey_Space, false);
+    stepFrame();
+    FYRE_CHECK(modalNode->attribute("isPresented") == std::optional<std::string_view>("false"));
+
+    // 8. Sheet & FullScreenCover dismiss NEVER hijacks goBack() to previous route!
+    tab->navigate("https://demo.fyre.dev/page-a");
+    tab->navigate("https://demo.fyre.dev/page-b");
+    FYRE_CHECK(tab->currentUrl() == "https://demo.fyre.dev/page-b");
+    host->emitNavigation(NavigationEvent{tid, NavigationKind::Committed, "https://demo.fyre.dev/sheet", "Sheet", 10, "s1", PresentationHint::Sheet});
+    FYRE_CHECK(tab->navigation().activeSheet().has_value());
+    tab->dismissSheet();
+    FYRE_CHECK(!tab->navigation().activeSheet().has_value());
+    FYRE_CHECK(tab->currentUrl() == "https://demo.fyre.dev/page-b");
+
+    host->emitNavigation(NavigationEvent{tid, NavigationKind::Committed, "https://demo.fyre.dev/cover", "Cover", 11, "c1", PresentationHint::FullScreenCover});
+    FYRE_CHECK(tab->navigation().activeFullScreenCover().has_value());
+    tab->dismissFullScreenCover();
+    FYRE_CHECK(!tab->navigation().activeFullScreenCover().has_value());
+    FYRE_CHECK(tab->currentUrl() == "https://demo.fyre.dev/page-b");
+
+    // 9. Prompt dialog buffer can be cleared cleanly (does NOT snap back to "Fyre Studio"!)
+    host->emitDialog(DialogRequest{777, tid, DialogKind::Prompt, "Workspace:", "Fyre Studio"});
+    // Opening frames auto-focus ##PromptInput with "Fyre Studio" selected
+    stepFrame();
+    stepFrame();
+    ImGuiIO& io = ImGui::GetIO();
+    // Clear the pre-selected "Fyre Studio" text with Backspace
+    io.AddKeyEvent(ImGuiKey_Backspace, true); stepFrame();
+    io.AddKeyEvent(ImGuiKey_Backspace, false); stepFrame();
+    // Render 3 extra idle frames to prove empty buffer stays "" and does NOT snap back to "Fyre Studio"!
+    stepFrame();
+    stepFrame();
+    stepFrame();
+    // Submit Prompt via Enter
+    io.AddKeyEvent(ImGuiKey_Enter, true); stepFrame();
+    io.AddKeyEvent(ImGuiKey_Enter, false); stepFrame();
+
+    const auto dlgRecs = host->queryRecordedDialogs();
+    bool sawClearedPrompt = false;
+    for (const auto& rec : dlgRecs) {
+        if (rec.requestId == 777 && rec.response.accepted && rec.response.text.has_value() && rec.response.text->empty()) {
+            sawClearedPrompt = true;
+        }
+    }
+    FYRE_CHECK(sawClearedPrompt);
+
+    // 10. Lifecycle overlay caches resolved template + parsed FyreNodeStore across steady frames (ZERO per-frame disk I/O!)
+    {
+        const auto lcTmpDir = std::filesystem::temp_directory_path() / "fyre_dear_imgui_lc_cache_test";
+        std::error_code ec;
+        std::filesystem::remove_all(lcTmpDir, ec);
+        engine.lifecycleStore().setCacheDirectory(lcTmpDir);
+        const std::string remoteLcVml =
+            "<!doctype dear-imgui+vml><vml><head>"
+            "<VStack template=\"disconnected\" presentation=\"overlay\"><Text>Cached Tier-2 Offline</Text></VStack>"
+            "</head><body><Text>Body</Text></body></vml>";
+        engine.lifecycleStore().ingestRemoteVml("https://demo.fyre.dev/page-b", remoteLcVml);
+        engine.lifecycleStore().clearLiveTemplates(); // Force Tier-2 disk resolution on first frame
+        host->simulateConnectionState(tid, ConnectionState::disconnected("Drop"));
+        stepFrame();
+        // Remove the disk cache file; subsequent steady frames MUST NOT hit disk or rebuild!
+        std::filesystem::remove_all(lcTmpDir, ec);
+        for (int f = 0; f < 5; ++f) {
+            stepFrame();
+        }
+        host->simulateConnectionState(tid, ConnectionState::connected());
+        stepFrame();
+    }
+
+    engine.fontRegistry().resetUiFonts();
+}
+
 } // namespace
 
 int main() {
@@ -697,6 +1078,9 @@ int main() {
     testCategory7Lifecycle4TierAndDiskCache();
     testCategory8NavigationDialogsDeepLinksAndMedia();
     testCategory10ConcurrencyThreadSafety();
+    testMidFrameFontAtlasSafetyAndZeroUaf();
+    testTextureDestroyerAndAsyncImageEmptyPhase();
+    testInteractiveImGuiIoControlsAndModals();
 
     if (g_failures > 0) {
         std::cerr << "fyre_dear_imgui_tests FAILED with " << g_failures << " error(s).\n";

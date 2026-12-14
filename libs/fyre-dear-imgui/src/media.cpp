@@ -7,11 +7,13 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <utility>
 
 namespace fyre::imgui {
 
@@ -64,6 +66,69 @@ uint8_t paethPredictor(int a, int b, int c) noexcept {
     return static_cast<uint8_t>(c);
 }
 
+ImFont* loadAtlasFontFromFileOwned(
+    ImFontAtlas* atlas,
+    const std::filesystem::path& path,
+    float pixelSize,
+    float rasterizerMultiply = 1.0f,
+    int fontNo = 0) {
+    if (atlas == nullptr || atlas->Locked || path.empty()) {
+        return nullptr;
+    }
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) || !std::filesystem::is_regular_file(path, ec)) {
+        return nullptr;
+    }
+    const auto fsize = std::filesystem::file_size(path, ec);
+    if (ec || fsize <= 100 || fsize > FyreFontRegistry::kMaxFontBytes) {
+        return nullptr;
+    }
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) {
+        return nullptr;
+    }
+    void* ownedBuf = IM_ALLOC(static_cast<size_t>(fsize));
+    if (ownedBuf == nullptr) {
+        return nullptr;
+    }
+    ifs.read(reinterpret_cast<char*>(ownedBuf), static_cast<std::streamsize>(fsize));
+    if (!ifs || static_cast<uintmax_t>(ifs.gcount()) != fsize) {
+        IM_FREE(ownedBuf);
+        return nullptr;
+    }
+
+    ImFontConfig cfg;
+    cfg.FontDataOwnedByAtlas = true; // Atlas owns & frees ownedBuf cleanly on destruction (never UAF)
+    cfg.OversampleH = 2;
+    cfg.OversampleV = 1;
+    cfg.PixelSnapH = false;
+    cfg.RasterizerMultiply = rasterizerMultiply;
+    cfg.FontNo = fontNo;
+    return atlas->AddFontFromMemoryTTF(ownedBuf, static_cast<int>(fsize), pixelSize, &cfg);
+}
+
+ImFont* tryLoadFirstAvailableFont(
+    ImFontAtlas* atlas,
+    const std::vector<std::filesystem::path>& candidates,
+    float pixelSize,
+    float rasterizerMultiply = 1.0f) {
+    for (const auto& p : candidates) {
+        if (ImFont* f = loadAtlasFontFromFileOwned(atlas, p, pixelSize, rasterizerMultiply)) {
+            return f;
+        }
+    }
+    return nullptr;
+}
+
+std::filesystem::path bundledFontPath(const char* filename) {
+#ifdef FYRE_IMGUI_FONTS_DIR
+    return std::filesystem::path(FYRE_IMGUI_FONTS_DIR) / filename;
+#else
+    (void)filename;
+    return {};
+#endif
+}
+
 } // namespace
 
 // ============================================================================
@@ -82,6 +147,119 @@ void FyreFontRegistry::setFetcher(std::shared_ptr<FyreFontResourceFetcher> fetch
 void FyreFontRegistry::setDiskCacheDirectory(std::filesystem::path dir) {
     std::lock_guard lock(m_mutex);
     m_diskCacheDir = std::move(dir);
+}
+
+bool FyreFontRegistry::loadDefaultUiFonts(float basePixelSize) {
+    if (ImGui::GetCurrentContext() == nullptr) {
+        return false;
+    }
+    ImGuiIO& io = ImGui::GetIO();
+    if (io.Fonts == nullptr || io.Fonts->Locked) {
+        return false;
+    }
+
+    const float sz = (basePixelSize > 0.0f) ? basePixelSize : 16.0f;
+
+    std::vector<std::filesystem::path> regularCandidates;
+    if (auto p = bundledFontPath("Roboto-Medium.ttf"); !p.empty()) regularCandidates.push_back(std::move(p));
+    if (auto p = bundledFontPath("DroidSans.ttf"); !p.empty()) regularCandidates.push_back(std::move(p));
+#if defined(__APPLE__)
+    regularCandidates.emplace_back("/System/Library/Fonts/Supplemental/Arial.ttf");
+    regularCandidates.emplace_back("/System/Library/Fonts/SFNS.ttf");
+#elif defined(_WIN32)
+    regularCandidates.emplace_back("C:/Windows/Fonts/segoeui.ttf");
+    regularCandidates.emplace_back("C:/Windows/Fonts/arial.ttf");
+#else
+    regularCandidates.emplace_back("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf");
+    regularCandidates.emplace_back("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf");
+#endif
+
+    std::vector<std::filesystem::path> boldCandidates;
+#if defined(__APPLE__)
+    boldCandidates.emplace_back("/System/Library/Fonts/Supplemental/Arial Bold.ttf");
+    boldCandidates.emplace_back("/System/Library/Fonts/Supplemental/Trebuchet MS Bold.ttf");
+#elif defined(_WIN32)
+    boldCandidates.emplace_back("C:/Windows/Fonts/segoeuib.ttf");
+    boldCandidates.emplace_back("C:/Windows/Fonts/arialbd.ttf");
+#else
+    boldCandidates.emplace_back("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf");
+    boldCandidates.emplace_back("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf");
+#endif
+
+    std::vector<std::filesystem::path> italicCandidates;
+#if defined(__APPLE__)
+    italicCandidates.emplace_back("/System/Library/Fonts/Supplemental/Arial Italic.ttf");
+    italicCandidates.emplace_back("/System/Library/Fonts/SFNSItalic.ttf");
+#elif defined(_WIN32)
+    italicCandidates.emplace_back("C:/Windows/Fonts/segoeuii.ttf");
+    italicCandidates.emplace_back("C:/Windows/Fonts/ariali.ttf");
+#else
+    italicCandidates.emplace_back("/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf");
+    italicCandidates.emplace_back("/usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf");
+#endif
+
+    std::vector<std::filesystem::path> boldItalicCandidates;
+#if defined(__APPLE__)
+    boldItalicCandidates.emplace_back("/System/Library/Fonts/Supplemental/Arial Bold Italic.ttf");
+#elif defined(_WIN32)
+    boldItalicCandidates.emplace_back("C:/Windows/Fonts/segoeuiz.ttf");
+    boldItalicCandidates.emplace_back("C:/Windows/Fonts/arialbi.ttf");
+#else
+    boldItalicCandidates.emplace_back("/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf");
+    boldItalicCandidates.emplace_back("/usr/share/fonts/truetype/liberation/LiberationSans-BoldItalic.ttf");
+#endif
+
+    std::vector<std::filesystem::path> monoCandidates;
+    if (auto p = bundledFontPath("Cousine-Regular.ttf"); !p.empty()) monoCandidates.push_back(std::move(p));
+#if defined(__APPLE__)
+    monoCandidates.emplace_back("/System/Library/Fonts/SFNSMono.ttf");
+    monoCandidates.emplace_back("/System/Library/Fonts/Menlo.ttc");
+    monoCandidates.emplace_back("/System/Library/Fonts/Supplemental/Courier New.ttf");
+#elif defined(_WIN32)
+    monoCandidates.emplace_back("C:/Windows/Fonts/consola.ttf");
+    monoCandidates.emplace_back("C:/Windows/Fonts/cour.ttf");
+#else
+    monoCandidates.emplace_back("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf");
+    monoCandidates.emplace_back("/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf");
+#endif
+
+    UiFontSet loaded;
+    loaded.basePixelSize = sz;
+    loaded.regular = tryLoadFirstAvailableFont(io.Fonts, regularCandidates, sz, 1.0f);
+    loaded.bold = tryLoadFirstAvailableFont(io.Fonts, boldCandidates, sz, 1.0f);
+    if (loaded.bold == nullptr && !regularCandidates.empty()) {
+        // Guaranteed crisp heavier contrast fallback when OS bold TTF isn't present
+        loaded.bold = tryLoadFirstAvailableFont(io.Fonts, regularCandidates, sz, 1.28f);
+    }
+    loaded.italic = tryLoadFirstAvailableFont(io.Fonts, italicCandidates, sz, 1.0f);
+    loaded.boldItalic = tryLoadFirstAvailableFont(io.Fonts, boldItalicCandidates, sz, 1.0f);
+    loaded.monospace = tryLoadFirstAvailableFont(io.Fonts, monoCandidates, std::max(12.0f, sz - 1.5f), 1.0f);
+
+    if (loaded.italic == nullptr) loaded.italic = loaded.regular;
+    if (loaded.bold == nullptr) loaded.bold = loaded.regular;
+    if (loaded.boldItalic == nullptr) loaded.boldItalic = loaded.bold;
+    if (loaded.monospace == nullptr) loaded.monospace = loaded.regular;
+
+    if (loaded.regular != nullptr) {
+        io.FontDefault = loaded.regular;
+        ImGui::GetStyle().FontSizeBase = sz;
+    }
+
+    {
+        std::lock_guard lock(m_mutex);
+        m_uiFonts = loaded;
+    }
+    return loaded.regular != nullptr;
+}
+
+void FyreFontRegistry::resetUiFonts() noexcept {
+    std::lock_guard lock(m_mutex);
+    m_uiFonts = UiFontSet{};
+}
+
+UiFontSet FyreFontRegistry::uiFonts() const noexcept {
+    std::lock_guard lock(m_mutex);
+    return m_uiFonts;
 }
 
 bool FyreFontRegistry::isWoffOrWoff2(std::span<const uint8_t> bytes) noexcept {
@@ -154,47 +332,119 @@ FontLoadOutcome FyreFontRegistry::registerFontBytes(
         return FontLoadOutcome::RejectedInvalid;
     }
 
-    RegisteredFontFace face;
-    face.family = payload.family;
-    face.sourceUrl = payload.sourceUrl.value_or("");
-    face.weight = std::clamp<uint16_t>(payload.weight == 0 ? 400u : payload.weight, 100u, 900u);
-    face.style = payload.style;
-    face.display = payload.display;
-    face.sfntBytes.assign(bytes.begin(), bytes.end());
-    face.loaded = true;
+    const std::string sourceUrl = payload.sourceUrl.value_or("");
 
-    // Optional disk cache persistence
-    if (!m_diskCacheDir.empty() && !face.sourceUrl.empty()) {
+    // Optional disk cache persistence (done before locking m_mutex)
+    std::filesystem::path diskCacheDirCopy;
+    {
+        std::lock_guard lock(m_mutex);
+        diskCacheDirCopy = m_diskCacheDir;
+    }
+    if (!diskCacheDirCopy.empty() && !sourceUrl.empty()) {
         std::error_code ec;
-        std::filesystem::create_directories(m_diskCacheDir, ec);
+        std::filesystem::create_directories(diskCacheDirCopy, ec);
         if (!ec) {
-            const auto outPath = m_diskCacheDir / (sha256Hex(face.sourceUrl) + ".sfnt");
+            const auto outPath = diskCacheDirCopy / (sha256Hex(sourceUrl) + ".sfnt");
             std::ofstream ofs(outPath, std::ios::binary | std::ios::trunc);
             if (ofs) {
                 ofs.write(
-                    reinterpret_cast<const char*>(face.sfntBytes.data()),
-                    static_cast<std::streamsize>(face.sfntBytes.size()));
+                    reinterpret_cast<const char*>(bytes.data()),
+                    static_cast<std::streamsize>(bytes.size()));
             }
         }
     }
 
-    // Load into active Dear ImGui ImFontAtlas if a context is active and SFNT has full tables
-    if (ImGui::GetCurrentContext() != nullptr && bytes.size() >= 64) {
-        auto& io = ImGui::GetIO();
-        if (io.Fonts != nullptr) {
-            ImFontConfig cfg;
-            cfg.FontDataOwnedByAtlas = false;
-            face.imguiFont = io.Fonts->AddFontFromMemoryTTF(
-                face.sfntBytes.data(),
-                static_cast<int>(face.sfntBytes.size()),
-                basePixelSize > 0.0f ? basePixelSize : 16.0f,
-                &cfg);
+    // Queue SFNT payload for safe pre-NewFrame ImFontAtlas ingestion (NEVER mutate atlas while Locked!)
+    std::lock_guard lock(m_mutex);
+    RegisteredFontFace face;
+    face.handleId = m_nextHandleId++;
+    face.family = payload.family;
+    face.sourceUrl = sourceUrl;
+    face.weight = std::clamp<uint16_t>(payload.weight == 0 ? 400u : payload.weight, 100u, 900u);
+    face.style = payload.style;
+    face.display = payload.display;
+    face.byteSize = bytes.size();
+    face.imguiFont = nullptr;
+    face.loaded = true;
+
+    if (bytes.size() >= 64) {
+        PendingFontUpload pending;
+        pending.handleId = face.handleId;
+        pending.sfntBytes.assign(bytes.begin(), bytes.end());
+        pending.basePixelSize = (basePixelSize > 0.0f) ? basePixelSize : 16.0f;
+        m_pendingUploads.push_back(std::move(pending));
+    }
+
+    m_faces.push_back(std::move(face));
+    return FontLoadOutcome::Loaded;
+}
+
+size_t FyreFontRegistry::flushPendingImGuiFonts() {
+    if (ImGui::GetCurrentContext() == nullptr) {
+        return 0;
+    }
+    ImGuiIO& io = ImGui::GetIO();
+    if (io.Fonts == nullptr || io.Fonts->Locked) {
+        // Atlas is locked mid-frame; preserve queue for the next pre-NewFrame flush.
+        return 0;
+    }
+
+    std::vector<PendingFontUpload> batch;
+    {
+        std::lock_guard lock(m_mutex);
+        if (m_pendingUploads.empty()) {
+            return 0;
+        }
+        batch.swap(m_pendingUploads);
+    }
+
+    size_t uploaded = 0;
+    std::vector<std::pair<uint64_t, ImFont*>> results;
+    results.reserve(batch.size());
+
+    for (auto& item : batch) {
+        // Dear ImGui AddFontFromMemoryTTF asserts font_data_size > 100; skip undersized stub buffers safely.
+        if (item.sfntBytes.size() <= 100) {
+            continue;
+        }
+        void* ownedBuf = IM_ALLOC(item.sfntBytes.size());
+        if (ownedBuf == nullptr) {
+            continue;
+        }
+        std::memcpy(ownedBuf, item.sfntBytes.data(), item.sfntBytes.size());
+
+        ImFontConfig cfg;
+        cfg.FontDataOwnedByAtlas = true; // Atlas owns & frees ownedBuf; FyreFontRegistry::clear() can never UAF!
+        cfg.OversampleH = 2;
+        cfg.OversampleV = 1;
+        ImFont* font = io.Fonts->AddFontFromMemoryTTF(
+            ownedBuf,
+            static_cast<int>(item.sfntBytes.size()),
+            item.basePixelSize > 0.0f ? item.basePixelSize : 16.0f,
+            &cfg);
+        if (font != nullptr) {
+            results.emplace_back(item.handleId, font);
+            ++uploaded;
         }
     }
 
+    if (!results.empty()) {
+        std::lock_guard lock(m_mutex);
+        for (const auto& [hid, font] : results) {
+            for (auto& face : m_faces) {
+                if (face.handleId == hid) {
+                    face.imguiFont = font;
+                    break;
+                }
+            }
+        }
+    }
+    return uploaded;
+}
+
+size_t FyreFontRegistry::pendingUploadCount() const {
     std::lock_guard lock(m_mutex);
-    m_faces.push_back(std::move(face));
-    return FontLoadOutcome::Loaded;
+    return m_pendingUploads.size();
 }
 
 FontLoadOutcome FyreFontRegistry::loadFontFace(const bridge::FontFacePayload& payload, float basePixelSize) {
@@ -226,9 +476,17 @@ FontLoadOutcome FyreFontRegistry::loadFontFace(const bridge::FontFacePayload& pa
         return FontLoadOutcome::RejectedInvalid;
     }
 
+    std::filesystem::path diskCacheDirCopy;
+    std::shared_ptr<FyreFontResourceFetcher> fetcherCopy;
+    {
+        std::lock_guard lock(m_mutex);
+        diskCacheDirCopy = m_diskCacheDir;
+        fetcherCopy = m_fetcher;
+    }
+
     // Check disk cache first
-    if (!m_diskCacheDir.empty()) {
-        const auto cachePath = m_diskCacheDir / (sha256Hex(*sanitized) + ".sfnt");
+    if (!diskCacheDirCopy.empty()) {
+        const auto cachePath = diskCacheDirCopy / (sha256Hex(*sanitized) + ".sfnt");
         std::error_code ec;
         if (std::filesystem::exists(cachePath, ec) && std::filesystem::file_size(cachePath, ec) <= kMaxFontBytes) {
             std::ifstream ifs(cachePath, std::ios::binary);
@@ -240,11 +498,6 @@ FontLoadOutcome FyreFontRegistry::loadFontFace(const bridge::FontFacePayload& pa
     }
 
     // Pluggable fetcher
-    std::shared_ptr<FyreFontResourceFetcher> fetcherCopy;
-    {
-        std::lock_guard lock(m_mutex);
-        fetcherCopy = m_fetcher;
-    }
     if (fetcherCopy) {
         if (auto res = fetcherCopy->fetchFontData(*sanitized, kMaxFontBytes); res.has_value()) {
             return registerFontBytes(payload, res->data, basePixelSize);
@@ -312,7 +565,7 @@ std::optional<RegisteredFontFace> FyreFontRegistry::matchFont(
     if (best == nullptr) {
         return std::nullopt;
     }
-    return *best;
+    return *best; // Lightweight metadata/handle only (no sfntBytes deep copy)
 }
 
 size_t FyreFontRegistry::registeredCount() const {
@@ -323,6 +576,7 @@ size_t FyreFontRegistry::registeredCount() const {
 void FyreFontRegistry::clear() {
     std::lock_guard lock(m_mutex);
     m_faces.clear();
+    m_pendingUploads.clear();
 }
 
 // ============================================================================
@@ -334,9 +588,20 @@ FyreImageLoader::FyreImageLoader(FyreDiagnostics* diag, size_t lruCapacity, int 
     , m_lruCapacity(std::max<size_t>(1, lruCapacity))
     , m_maxPixelDimension(std::max(16, maxPixelDimension)) {}
 
+FyreImageLoader::~FyreImageLoader() {
+    m_shuttingDown.store(true, std::memory_order_release);
+    waitForPendingLoads();
+    clearCache();
+}
+
 void FyreImageLoader::setFetcher(std::shared_ptr<FyreImageResourceFetcher> fetcher) {
     std::lock_guard lock(m_mutex);
     m_fetcher = std::move(fetcher);
+}
+
+void FyreImageLoader::setTextureDestroyer(TextureDestroyFn destroyer) {
+    std::lock_guard lock(m_mutex);
+    m_textureDestroyer = std::move(destroyer);
 }
 
 void FyreImageLoader::setMaxPixelDimension(int maxDim) {
@@ -344,24 +609,77 @@ void FyreImageLoader::setMaxPixelDimension(int maxDim) {
     m_maxPixelDimension = std::max(16, maxDim);
 }
 
+void FyreImageLoader::notifyDestroyed(std::vector<std::shared_ptr<DecodedImage>>& evicted) {
+    if (evicted.empty()) {
+        return;
+    }
+    TextureDestroyFn destroyerCopy;
+    {
+        std::lock_guard lock(m_mutex);
+        destroyerCopy = m_textureDestroyer;
+    }
+    for (auto& img : evicted) {
+        if (img && img->gpuTextureId != 0) {
+            const uint64_t tid = std::exchange(img->gpuTextureId, 0u);
+            if (destroyerCopy) {
+                destroyerCopy(tid);
+            }
+        }
+    }
+}
+
+void FyreImageLoader::pruneFinishedTasksLocked() {
+    auto it = m_pendingTasks.begin();
+    while (it != m_pendingTasks.end()) {
+        if (!it->valid() || it->wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            it = m_pendingTasks.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void FyreImageLoader::waitForPendingLoads() {
+    std::vector<std::future<void>> tasks;
+    {
+        std::lock_guard lock(m_mutex);
+        tasks.swap(m_pendingTasks);
+    }
+    for (auto& f : tasks) {
+        if (f.valid()) {
+            f.wait();
+        }
+    }
+}
+
 void FyreImageLoader::putDecoded(std::string url, DecodedImage image) {
     if (!image.valid()) {
         return;
     }
-    std::lock_guard lock(m_mutex);
-    image = downsampleIfNeeded(std::move(image), m_maxPixelDimension);
-    auto ptr = std::make_shared<DecodedImage>(std::move(image));
-    if (const auto it = m_cache.find(url); it != m_cache.end()) {
-        m_lru.erase(it->second);
-        m_cache.erase(it);
+    std::vector<std::shared_ptr<DecodedImage>> evicted;
+    {
+        std::lock_guard lock(m_mutex);
+        image = downsampleIfNeeded(std::move(image), m_maxPixelDimension);
+        auto ptr = std::make_shared<DecodedImage>(std::move(image));
+        if (const auto it = m_cache.find(url); it != m_cache.end()) {
+            if (it->second->second) {
+                evicted.push_back(std::move(it->second->second));
+            }
+            m_lru.erase(it->second);
+            m_cache.erase(it);
+        }
+        while (m_lru.size() >= m_lruCapacity) {
+            if (m_lru.back().second) {
+                evicted.push_back(std::move(m_lru.back().second));
+            }
+            m_cache.erase(m_lru.back().first);
+            m_lru.pop_back();
+        }
+        m_failed.erase(url);
+        m_lru.emplace_front(url, std::move(ptr));
+        m_cache.emplace(std::move(url), m_lru.begin());
     }
-    while (m_lru.size() >= m_lruCapacity) {
-        m_cache.erase(m_lru.back().first);
-        m_lru.pop_back();
-    }
-    m_failed.erase(url);
-    m_lru.emplace_front(url, std::move(ptr));
-    m_cache.emplace(std::move(url), m_lru.begin());
+    notifyDestroyed(evicted);
 }
 
 DecodedImage FyreImageLoader::downsampleIfNeeded(DecodedImage img, int maxDimension) {
@@ -530,7 +848,24 @@ std::optional<DecodedImage> FyreImageLoader::decodePng(std::span<const uint8_t> 
     return downsampleIfNeeded(std::move(out), maxDimension);
 }
 
-std::optional<DecodedImage> FyreImageLoader::generateProcedural(std::string_view uri) const {
+std::optional<DecodedImage> FyreImageLoader::decodePngFile(const std::filesystem::path& path, int maxDimension) {
+    std::error_code ec;
+    if (path.empty() || !std::filesystem::exists(path, ec) || !std::filesystem::is_regular_file(path, ec)) {
+        return std::nullopt;
+    }
+    const auto sz = std::filesystem::file_size(path, ec);
+    if (ec || sz == 0 || sz > kMaxEncodedImageBytes) {
+        return std::nullopt;
+    }
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) {
+        return std::nullopt;
+    }
+    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    return decodePng(bytes, maxDimension);
+}
+
+std::optional<DecodedImage> FyreImageLoader::generateProcedural(std::string_view uri) {
     if (uri == "fyre://broken") {
         return std::nullopt;
     }
@@ -563,7 +898,6 @@ std::optional<DecodedImage> FyreImageLoader::generateProcedural(std::string_view
                 g = 0.42f + 0.48f * ring;
                 b = 0.32f + 0.35f * (1.0f - fy);
             } else if (uri == "fyre://brand") {
-                // Faceted Glass Planes inspired warm orange/coral/amber gradient
                 const float diag = fx * 0.65f + fy * 0.35f;
                 r = 0.98f - 0.12f * fy;
                 g = 0.34f + 0.38f * diag;
@@ -581,6 +915,39 @@ std::optional<DecodedImage> FyreImageLoader::generateProcedural(std::string_view
     return img;
 }
 
+std::optional<DecodedImage> FyreImageLoader::fetchAndDecodeNonProcedural(
+    const std::string& key,
+    const std::shared_ptr<FyreImageResourceFetcher>& fetcherCopy,
+    int maxDimension,
+    std::string& outError) const {
+    // 1. Inline data:image/png;base64,...
+    if (key.rfind("data:image/png;base64,", 0) == 0) {
+        const auto bytes = decodeBase64(std::string_view(key).substr(22));
+        if (auto decoded = decodePng(bytes, maxDimension); decoded.has_value()) {
+            return decoded;
+        }
+        outError = "Invalid base64 PNG data URL";
+        return std::nullopt;
+    }
+
+    // 2. Pluggable FyreImageResourceFetcher
+    if (fetcherCopy) {
+        if (auto res = fetcherCopy->fetchImageData(key, kMaxEncodedImageBytes); res.has_value()) {
+            if (auto decoded = decodePng(res->data, maxDimension); decoded.has_value()) {
+                return decoded;
+            }
+        }
+    }
+
+    // 3. Local PNG file (for bundled assets)
+    if (auto decoded = decodePngFile(key, maxDimension); decoded.has_value()) {
+        return decoded;
+    }
+
+    outError = "Unable to load image: " + key;
+    return std::nullopt;
+}
+
 ImageLoadResult FyreImageLoader::load(std::string_view rawUrl, std::string_view nodeSummary) {
     const auto sanitized = SafeAttributes::sanitizeUrl(rawUrl, true, m_diag, nodeSummary, "src");
     if (!sanitized.has_value()) {
@@ -588,6 +955,8 @@ ImageLoadResult FyreImageLoader::load(std::string_view rawUrl, std::string_view 
     }
 
     const std::string key = *sanitized;
+    std::shared_ptr<FyreImageResourceFetcher> fetcherCopy;
+    int maxDimCopy = kDefaultMaxPixelDimension;
     {
         std::lock_guard lock(m_mutex);
         if (const auto it = m_cache.find(key); it != m_cache.end()) {
@@ -597,9 +966,11 @@ ImageLoadResult FyreImageLoader::load(std::string_view rawUrl, std::string_view 
         if (const auto fit = m_failed.find(key); fit != m_failed.end()) {
             return {AsyncImagePhase::Failure, nullptr, fit->second};
         }
+        fetcherCopy = m_fetcher;
+        maxDimCopy = m_maxPixelDimension;
     }
 
-    // 1. Procedural fyre:// assets
+    // Procedural fyre:// assets (instant in-memory generation)
     if (key.rfind("fyre://", 0) == 0) {
         if (auto proc = generateProcedural(key); proc.has_value()) {
             putDecoded(key, std::move(*proc));
@@ -610,59 +981,97 @@ ImageLoadResult FyreImageLoader::load(std::string_view rawUrl, std::string_view 
         return {AsyncImagePhase::Failure, nullptr, m_failed[key]};
     }
 
-    // 2. Inline data:image/png;base64,...
-    if (key.rfind("data:image/png;base64,", 0) == 0) {
-        const auto bytes = decodeBase64(std::string_view(key).substr(22));
-        if (auto decoded = decodePng(bytes, m_maxPixelDimension); decoded.has_value()) {
-            putDecoded(key, std::move(*decoded));
-            return load(key, nodeSummary);
-        }
-        std::lock_guard lock(m_mutex);
-        m_failed[key] = "Invalid base64 PNG data URL";
-        return {AsyncImagePhase::Failure, nullptr, m_failed[key]};
-    }
-
-    // 3. Pluggable FyreImageResourceFetcher
-    std::shared_ptr<FyreImageResourceFetcher> fetcherCopy;
-    {
-        std::lock_guard lock(m_mutex);
-        fetcherCopy = m_fetcher;
-    }
-    if (fetcherCopy) {
-        if (auto res = fetcherCopy->fetchImageData(key, kMaxEncodedImageBytes); res.has_value()) {
-            if (auto decoded = decodePng(res->data, m_maxPixelDimension); decoded.has_value()) {
-                putDecoded(key, std::move(*decoded));
-                return load(key, nodeSummary);
-            }
-        }
-    }
-
-    // 4. Local PNG file (for bundled assets)
-    std::error_code ec;
-    if (std::filesystem::exists(key, ec) && std::filesystem::is_regular_file(key, ec)) {
-        const auto sz = std::filesystem::file_size(key, ec);
-        if (!ec && sz <= kMaxEncodedImageBytes) {
-            std::ifstream ifs(key, std::ios::binary);
-            if (ifs) {
-                std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-                if (auto decoded = decodePng(bytes, m_maxPixelDimension); decoded.has_value()) {
-                    putDecoded(key, std::move(*decoded));
-                    return load(key, nodeSummary);
-                }
-            }
-        }
+    std::string err;
+    if (auto decoded = fetchAndDecodeNonProcedural(key, fetcherCopy, maxDimCopy, err); decoded.has_value()) {
+        putDecoded(key, std::move(*decoded));
+        return load(key, nodeSummary);
     }
 
     std::lock_guard lock(m_mutex);
-    m_failed[key] = "Unable to load image: " + key;
+    m_failed[key] = err;
+    return {AsyncImagePhase::Failure, nullptr, err};
+}
+
+ImageLoadResult FyreImageLoader::loadAsync(std::string_view rawUrl, std::string_view nodeSummary) {
+    const auto sanitized = SafeAttributes::sanitizeUrl(rawUrl, true, m_diag, nodeSummary, "src");
+    if (!sanitized.has_value()) {
+        return {AsyncImagePhase::Failure, nullptr, "Unsafe or invalid image URL"};
+    }
+
+    const std::string key = *sanitized;
+    std::shared_ptr<FyreImageResourceFetcher> fetcherCopy;
+    int maxDimCopy = kDefaultMaxPixelDimension;
+    {
+        std::lock_guard lock(m_mutex);
+        pruneFinishedTasksLocked();
+        if (const auto it = m_cache.find(key); it != m_cache.end()) {
+            m_lru.splice(m_lru.begin(), m_lru, it->second);
+            return {AsyncImagePhase::Success, it->second->second, {}};
+        }
+        if (const auto fit = m_failed.find(key); fit != m_failed.end()) {
+            return {AsyncImagePhase::Failure, nullptr, fit->second};
+        }
+        if (key.rfind("fyre://", 0) != 0) {
+            if (m_inFlight.contains(key)) {
+                return {AsyncImagePhase::Empty, nullptr, {}};
+            }
+            if (m_shuttingDown.load(std::memory_order_acquire)) {
+                return {AsyncImagePhase::Empty, nullptr, {}};
+            }
+            m_inFlight.insert(key);
+            fetcherCopy = m_fetcher;
+            maxDimCopy = m_maxPixelDimension;
+            m_pendingTasks.push_back(std::async(
+                std::launch::async,
+                [this, key, fetcherCopy, maxDimCopy]() {
+                    if (m_shuttingDown.load(std::memory_order_acquire)) {
+                        std::lock_guard lk(m_mutex);
+                        m_inFlight.erase(key);
+                        return;
+                    }
+                    std::string err;
+                    auto decoded = fetchAndDecodeNonProcedural(key, fetcherCopy, maxDimCopy, err);
+                    if (decoded.has_value() && !m_shuttingDown.load(std::memory_order_acquire)) {
+                        putDecoded(key, std::move(*decoded));
+                        std::lock_guard lk(m_mutex);
+                        m_inFlight.erase(key);
+                    } else {
+                        std::lock_guard lk(m_mutex);
+                        m_inFlight.erase(key);
+                        if (!m_shuttingDown.load(std::memory_order_acquire)) {
+                            m_failed[key] = err.empty() ? ("Unable to load image: " + key) : err;
+                        }
+                    }
+                }));
+            return {AsyncImagePhase::Empty, nullptr, {}};
+        }
+    }
+
+    // Procedural fyre:// assets remain immediate & non-blocking in-memory
+    if (auto proc = generateProcedural(key); proc.has_value()) {
+        putDecoded(key, std::move(*proc));
+        return load(key, nodeSummary);
+    }
+    std::lock_guard lock(m_mutex);
+    m_failed[key] = "Procedural asset not found: " + key;
     return {AsyncImagePhase::Failure, nullptr, m_failed[key]};
 }
 
 void FyreImageLoader::clearCache() {
-    std::lock_guard lock(m_mutex);
-    m_lru.clear();
-    m_cache.clear();
-    m_failed.clear();
+    std::vector<std::shared_ptr<DecodedImage>> evicted;
+    {
+        std::lock_guard lock(m_mutex);
+        evicted.reserve(m_lru.size());
+        for (auto& [_, ptr] : m_lru) {
+            if (ptr) {
+                evicted.push_back(std::move(ptr));
+            }
+        }
+        m_lru.clear();
+        m_cache.clear();
+        m_failed.clear();
+    }
+    notifyDestroyed(evicted);
 }
 
 size_t FyreImageLoader::cacheSize() const {

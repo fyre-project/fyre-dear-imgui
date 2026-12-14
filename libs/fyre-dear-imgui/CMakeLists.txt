@@ -28,6 +28,7 @@ add_library(fyre_dear_imgui STATIC
     src/media.cpp
     src/headless_rasterizer.cpp
     src/devtools.cpp
+    src/renderer_widgets.cpp
     src/renderer.cpp
     src/engine.cpp
 )
