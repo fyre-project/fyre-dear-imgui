@@ -109,7 +109,7 @@ Requires **CMake 3.24+**, **Ninja**, a **C++20** compiler, **ZLIB**, and (for in
 - **Shared C++20 Bridge (`fyre-bridge-cpp` `v0.3.0`):** [fyre-project/fyre-bridge-cpp](https://github.com/fyre-project/fyre-bridge-cpp)
 - **Shared Zig Mock Crane Engine (`crane-mock` `v0.3.0`):** [fyre-project/crane-mock](https://github.com/fyre-project/crane-mock)
 - **Fyre TCK (`fyre-tck`):** [fyre-project/fyre-tck](https://github.com/fyre-project/fyre-tck)
-- **Crane Web Engine:** [zig-whatwg/crane](https://github.com/zig-whatwg/crane)
+- **Crane Web Engine:** [crana-casa/crane](https://github.com/crana-casa/crane)
 
 ---
 
